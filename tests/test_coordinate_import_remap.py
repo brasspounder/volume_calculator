@@ -169,7 +169,9 @@ class TestImportTwoSurfacesAutoRemap:
     def test_import_two_surfaces_with_remap(self, monkeypatch, tmp_path):
         app = create_mock_app()
         app.cbo_projects = MagicMock()
-        app._create_project_folder = lambda name: (name, str(tmp_path / "proj"))
+        proj_dir = tmp_path / "proj"
+        proj_dir.mkdir(exist_ok=True)
+        app._create_project_folder = lambda name: (name, str(proj_dir))
         app._scan_saved_projects = MagicMock()
 
         f_top = tmp_path / "top.txt"

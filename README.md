@@ -1,10 +1,10 @@
-# GeoVolume Pro v1.1.0 (Tkinter Edition)
+# GeoVolume Pro v1.1.1 (Tkinter Edition)
 
-[![Release](https://img.shields.io/github/v/release/r888tx-cpu/volume_calculator?color=0284c7&label=Релиз%20v1.1.0)](https://github.com/r888tx-cpu/volume_calculator/releases/tag/v1.1.0)
-[![Platform](https://img.shields.io/badge/Платформа-Windows%207%2F8%2F10%2F11-22c55e)](https://github.com/r888tx-cpu/volume_calculator/releases/tag/v1.1.0)
+[![Release](https://img.shields.io/github/v/release/brasspounder/volume_calculator?color=0284c7&label=Релиз%20v1.1.1)](https://github.com/brasspounder/volume_calculator/releases/tag/v1.1.1)
+[![Platform](https://img.shields.io/badge/Платформа-Windows%207%2F8%2F10%2F11-22c55e)](https://github.com/brasspounder/volume_calculator/releases/tag/v1.1.1)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3b82f6)](https://www.python.org/)
 
-**GeoVolume Pro v1.1.0** — инженерная программа для расчета объемов земляных масс (насыпь, выемка, баланс) по геодезическим координатам (TXT, CSV, DAT, XYZ). Разработана на классическом графическом стеке Tkinter / Win32 GDI для гарантированной работы на всех версиях Windows, включая Windows 7, 8 и 8.1.
+**GeoVolume Pro v1.1.1** — инженерная программа для расчета объемов земляных масс (насыпь, выемка, баланс) по геодезическим координатам (TXT, CSV, DAT, XYZ). Разработана на классическом графическом стеке Tkinter / Win32 GDI для гарантированной работы на всех версиях Windows, включая Windows 7, 8 и 8.1.
 
 ---
 
@@ -14,11 +14,18 @@
 
 | ОС | Версия | Графический стек | Ссылка на скачивание |
 | :--- | :---: | :---: | :--- |
-| **Windows 7 / 8 / 8.1 / 10 / 11** (64-bit) | **v1.1.0** *(актуальная)* | Tkinter / Win32 GDI | 👉 [**GeoVolumePro_v1.1.0_win64.zip**](https://github.com/r888tx-cpu/volume_calculator/releases/download/v1.1.0/GeoVolumePro_v1.1.0_win64.zip) *(~65 МБ)* |
+| **Windows 7 / 8 / 8.1 / 10 / 11** (64-bit) | **v1.1.1** *(актуальная)* | Tkinter / Win32 GDI | 👉 [**GeoVolumePro_v1.1.1_win64.zip**](https://github.com/brasspounder/volume_calculator/releases/download/v1.1.1/GeoVolumePro_v1.1.1_win64.zip) *(~66 МБ)* |
 
 **Запуск:** распакуйте архив и запустите `GeoVolumePro.exe`.
 
 ---
+
+## Что нового в версии 1.1.1
+
+* **Повышена точность и строгость расчётов (`volume_engine`, `geo_parser`, `dxf_importer`, `dxf_exporter`):** защита от самопересекающихся контуров и вырожденных поверхностей, честный учёт перекрытия при смещённых гранях съёмки, исправлены знаки/единицы/анизотропия шага в 3D-площадях и экспорте DXF (включая переброшенные рёбра TIN), строгий отказ при `NaN`/`Inf`.
+* **Надёжность проектов и автосохранения:** атомарная запись `.volproj`, отчётов, PNG, DXF и релизных архивов с проверкой целостности, сохранение `.bak`, защита от потери несохранённых правок при переключении/закрытии/отказе записи, корректное удаление последней точки.
+* **Исправлено интерактивное редактирование и Undo/Redo:** согласованная перенумерация выделения и истории при удалении точек, сохранение порядка вершин контура через снимки `old_boundary`, валидация перетаскивания вершин контура, защита рамочного выделения от `None`/`NaN`/`Inf`, инвалидация расчёта и кэшей при любых изменениях геометрии и TIN, пересчёт в режиме двух независимых поверхностей без контура.
+* **Стабильность диалогов:** единый парсер и строгая валидация в `CoordinateRemapDialog`, подтверждение перезаписи и атомарная запись DXF, защита от пустых/битых сеток в `FullScreen3DViewer` и `TINTableDialog`.
 
 ## Что нового в версии 1.1.0
 
@@ -29,7 +36,7 @@
 
 ---
 
-## Возможности версии 1.1.0
+## Возможности версии 1.1.1
 
 * **Совместимость:** 100% поддержка Windows 7 SP1, Windows 8, Windows 8.1, 10 и 11.
 * **Методы расчета:** послойная триангуляция Делоне (TIN) с обрезкой по контуру и численное интегрирование по регулярной сетке.
@@ -66,7 +73,7 @@
 ## 💻 Запуск из исходного кода
 
 ```powershell
-git clone -b v1.x https://github.com/r888tx-cpu/volume_calculator.git
+git clone -b v1.x https://github.com/brasspounder/volume_calculator.git
 cd volume_calculator
 python -m venv .venv; .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt

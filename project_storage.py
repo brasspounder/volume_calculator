@@ -7,6 +7,7 @@ import os
 import json
 import re
 import glob
+import shutil
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
@@ -30,6 +31,18 @@ class ProjectStorageService:
     """Сервис для сохранения, загрузки и управления структурой проектов."""
 
     @staticmethod
+    def _is_valid_project_file(path: str) -> bool:
+        """Проверяет, что файл существует и содержит валидный JSON-объект (dict)."""
+        try:
+            with open(path, "r", encoding="utf-8") as vf:
+                raw = vf.read()
+            if not raw.strip():
+                return False
+            return isinstance(json.loads(raw), dict)
+        except Exception:
+            return False
+
+    @staticmethod
     def save_project_file(proj_path: str, data: Dict[str, Any]) -> bool:
         """
         Атомарно сохраняет структуру данных проекта в файл proj_path.
@@ -37,9 +50,11 @@ class ProjectStorageService:
         """
         temp_path = proj_path + ".tmp"
         bak_path = proj_path + ".bak"
+        bak_tmp_path = proj_path + ".bak.tmp"
 
         try:
-            os.makedirs(os.path.dirname(proj_path), exist_ok=True)
+            parent_dir = os.path.dirname(os.path.abspath(proj_path))
+            os.makedirs(parent_dir, exist_ok=True)
             indent = None if len(data.get("points", [])) > 1000 else 2
             separators = (',', ':') if indent is None else None
             with open(temp_path, "w", encoding="utf-8") as f:
@@ -50,30 +65,55 @@ class ProjectStorageService:
                 f.flush()
                 os.fsync(f.fileno())
 
-            if os.path.exists(proj_path):
+            # Снимаем резервную копию текущего основного файла во временный файл,
+            # НЕ перемещая и НЕ удаляя основной файл до успешного атомарного коммита.
+            has_bak_tmp = False
+            if os.path.exists(proj_path) and ProjectStorageService._is_valid_project_file(proj_path):
                 try:
-                    if os.path.exists(bak_path):
-                        os.remove(bak_path)
-                    os.replace(proj_path, bak_path)
-                except Exception:
-                    pass
+                    with open(proj_path, "rb") as src_f, open(bak_tmp_path, "wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
+                        dst_f.flush()
+                        os.fsync(dst_f.fileno())
+                    has_bak_tmp = True
+                except Exception as bak_err:
+                    print(f"Предупреждение: не удалось подготовить резервную копию {bak_tmp_path}: {bak_err}")
+                    if os.path.exists(bak_tmp_path):
+                        try:
+                            os.remove(bak_tmp_path)
+                        except OSError:
+                            pass
+            elif os.path.exists(proj_path):
+                print(f"Предупреждение: текущий файл проекта поврежден, существующий .bak сохранен: {bak_path}")
 
             os.replace(temp_path, proj_path)
+
+            if has_bak_tmp:
+                try:
+                    os.replace(bak_tmp_path, bak_path)
+                except Exception as bak_commit_err:
+                    print(f"Предупреждение: не удалось обновить резервную копию {bak_path}: {bak_commit_err}")
+                    if os.path.exists(bak_tmp_path):
+                        try:
+                            os.remove(bak_tmp_path)
+                        except OSError:
+                            pass
             return True
         except Exception as e:
             print(f"Ошибка сохранения проекта: {e}")
-            if os.path.exists(temp_path):
-                try:
-                    os.remove(temp_path)
-                except Exception:
-                    pass
+            for cleanup_path in (temp_path, bak_tmp_path):
+                if os.path.exists(cleanup_path):
+                    try:
+                        os.remove(cleanup_path)
+                    except OSError:
+                        pass
             return False
 
     @staticmethod
     def load_project_file(proj_path: str) -> Optional[Dict[str, Any]]:
         """
         Загружает данные проекта из файла proj_path.
-        При повреждении основного файла автоматически пытается загрузить резервную копию .bak.
+        При повреждении основного файла или неверном типе JSON (не dict) автоматически
+        пытается загрузить резервную копию .bak.
         Возвращает dict с данными проекта или None при ошибке.
         """
         for candidate_path in [proj_path, proj_path + ".bak"]:
@@ -82,12 +122,18 @@ class ProjectStorageService:
             try:
                 with open(candidate_path, "r", encoding="utf-8") as f:
                     raw = f.read()
-                if raw.strip():
-                    return json.loads(raw)
-            except (json.JSONDecodeError, ValueError):
+                if not raw.strip():
+                    continue
+                parsed = json.loads(raw)
+                if not isinstance(parsed, dict):
+                    print(f"Неверный формат файла проекта (ожидался dict, получен {type(parsed).__name__}): {candidate_path}")
+                    continue
+                if candidate_path != proj_path:
+                    print(f"Проект восстановлен из резервной копии: {candidate_path}")
+                return parsed
+            except Exception as e:
+                print(f"Не удалось прочитать файл проекта {candidate_path}: {e}")
                 continue
-            except Exception:
-                return None
         return None
 
     @staticmethod

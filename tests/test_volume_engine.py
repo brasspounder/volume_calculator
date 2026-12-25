@@ -52,6 +52,12 @@ class TestPolygonArea2d:
         square_3d = np.array([[0, 0, 5], [10, 0, 5], [10, 10, 5], [0, 10, 5]], dtype=float)
         assert np.isclose(polygon_area_2d(square_3d[:, :2]), 100.0, atol=1e-10)
 
+    def test_translation_invariance_small_polygon(self):
+        """Малый полигон на больших геодезических координатах не теряет площадь из-за float64."""
+        local = np.array([[0.0, 0.0], [0.01, 0.0], [0.01, 0.01], [0.0, 0.01]], dtype=float)
+        shifted = local + np.array([439000.0, 2281300.0])
+        assert np.isclose(polygon_area_2d(shifted), polygon_area_2d(local), atol=1e-7)
+
 
 class TestTriSurfaceArea3d:
     """Тесты для calculate_tri_surface_area_3d."""
@@ -410,4 +416,171 @@ class TestVolumeCalculatorCalculate:
         assert res["top_area_3d"] == pytest.approx(100.0, abs=0.5)
         assert res["bot_area_3d"] > res["top_area_3d"]
         assert res["bot_area_3d"] > res["area_2d"]
+
+    def test_single_surface_bottom_only_fill_pyramid(self):
+        """P0-1: при stitching=True единственная точка выше контура в bottom_points даёт насыпь ~100 м³."""
+        b = np.array([[0, 0, 0], [10, 0, 0], [10, 10, 0], [0, 10, 0]], dtype=float)
+        high = np.array([[5, 5, 3.0]], dtype=float)
+        r = VolumeCalculator(np.empty((0, 3)), high, b, grid_resolution=0.05).calculate()
+        assert "error" not in r
+        assert r["work_type"] == "fill"
+        assert r["v_fill"] == pytest.approx(100.0, abs=5.0)
+        assert r["v_cut"] == pytest.approx(0.0, abs=1e-9)
+
+    def test_single_surface_top_only_cut_pyramid(self):
+        """Симметричный P0-1: при stitching=True единственная точка ниже контура в top_points даёт выемку ~100 м³."""
+        b = np.array([[0, 0, 0], [10, 0, 0], [10, 10, 0], [0, 10, 0]], dtype=float)
+        low = np.array([[5, 5, -3.0]], dtype=float)
+        r = VolumeCalculator(low, np.empty((0, 3)), b, grid_resolution=0.05).calculate()
+        assert "error" not in r
+        assert r["work_type"] == "cut"
+        assert r["v_cut"] == pytest.approx(100.0, abs=5.0)
+        assert r["v_fill"] == pytest.approx(0.0, abs=1e-9)
+
+    def test_disjoint_independent_surfaces_return_error(self):
+        """P0-2: непересекающиеся независимые поверхности без allow_extrapolation возвращают ошибку."""
+        top = np.array([[0, 0, 2], [1, 0, 2], [0, 1, 2]], dtype=float)
+        bottom = np.array([[3, 0, 0], [4, 0, 0], [3, 1, 0]], dtype=float)
+        r = VolumeCalculator(top, bottom, stitching=False, work_type="grading").calculate()
+        assert "error" in r
+
+    def test_nonfinite_inputs_rejected(self):
+        """P1-2: NaN/Inf во входных точках, контуре или grid_resolution отклоняются."""
+        good = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=float)
+        bad_nan = np.array([[0, 0, np.nan], [1, 0, 0], [0, 1, 0]], dtype=float)
+        bad_inf = np.array([[0, 0, 0], [np.inf, 0, 0], [0, 1, 0]], dtype=float)
+        with pytest.raises(ValueError):
+            VolumeCalculator(bad_nan, good)
+        with pytest.raises(ValueError):
+            VolumeCalculator(good, bad_inf)
+        with pytest.raises(ValueError):
+            VolumeCalculator(good, good, boundary_points=bad_nan)
+        with pytest.raises(ValueError):
+            VolumeCalculator(good, good, grid_resolution=float("nan"))
+
+    def test_degenerate_boundary_returns_error(self):
+        """Вырожденный (нулевой по площади) контур отклоняется."""
+        pts = np.array([[0, 0, 1], [1, 0, 2], [0, 1, 3]], dtype=float)
+        line_bound = np.array([[0, 0, 0], [5, 0, 0], [10, 0, 0]], dtype=float)
+        r = VolumeCalculator(pts, pts, boundary_points=line_bound).calculate()
+        assert "error" in r
+
+    def test_explicit_extrapolation_flag_marks_result(self):
+        """allow_extrapolation=True явно маркирует extrapolated=True."""
+        top = np.array([[0, 0, 2], [1, 0, 2], [0, 1, 2]], dtype=float)
+        bottom = np.array([[3, 0, 0], [4, 0, 0], [3, 1, 0]], dtype=float)
+        r = VolumeCalculator(top, bottom, stitching=False, work_type="grading", allow_extrapolation=True).calculate()
+        assert "error" not in r
+        assert r["extrapolated"] is True
+
+    def test_strict_touching_edges_have_zero_overlap(self):
+        """Round-2 P0-1: касающиеся по ребру квадраты не образуют площадь перекрытия."""
+        top = np.array([[0, 0, 2], [1, 0, 2], [1, 1, 2], [0, 1, 2]], dtype=float)
+        bottom = np.array([[1, 0, 0], [2, 0, 0], [2, 1, 0], [1, 1, 0]], dtype=float)
+        r = VolumeCalculator(top, bottom, stitching=False, work_type="grading", grid_resolution=0.05).calculate()
+        assert "error" in r or abs(r["v_net"]) < 1e-8
+
+    def test_strict_custom_tin_disjoint_returns_error(self):
+        """Round-2 P0-1: calculate_with_custom_tin соблюдает строгий overlap без экстраполяции."""
+        top = np.array([[0, 0, 2], [1, 0, 2], [0, 1, 2]], dtype=float)
+        bottom = np.array([[3, 0, 0], [4, 0, 0], [3, 1, 0]], dtype=float)
+        c = VolumeCalculator(top, bottom, stitching=False, work_type="grading")
+        r = c.calculate_with_custom_tin(top[:, :2], np.array([[0, 1, 2]]), pts_3d=top, tin_surface="top")
+        assert "error" in r or abs(r["v_net"]) < 1e-8
+
+    def test_independent_auto_cut_and_fill_polarity(self):
+        """Round-2 P0-2: независимые поверхности интегрируют знаковую разность dh = top - bottom."""
+        sq0 = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], dtype=float)
+        sq2 = np.array([[0, 0, 2], [1, 0, 2], [1, 1, 2], [0, 1, 2]], dtype=float)
+        r_cut = VolumeCalculator(sq0, sq2, stitching=False, work_type="auto", grid_resolution=0.05).calculate()
+        assert "error" not in r_cut
+        assert r_cut["v_cut"] == pytest.approx(2.0, abs=0.02)
+        assert r_cut["v_fill"] == pytest.approx(0.0, abs=1e-9)
+        assert r_cut["v_net"] == pytest.approx(-2.0, abs=0.02)
+
+        r_fill = VolumeCalculator(sq2, sq0, stitching=False, work_type="auto", grid_resolution=0.05).calculate()
+        assert "error" not in r_fill
+        assert r_fill["v_fill"] == pytest.approx(2.0, abs=0.02)
+        assert r_fill["v_cut"] == pytest.approx(0.0, abs=1e-9)
+        assert r_fill["v_net"] == pytest.approx(2.0, abs=0.02)
+
+    def test_anisotropic_grid_surface_area_3d(self):
+        """Round-3 P0-1: 3D площадь учитывает разные шаги dx и dy на вытянутом прямоугольнике."""
+        top = np.array([[0, 0, 0], [10, 0, 0], [10, 1, 1], [0, 1, 1]], dtype=float)
+        bottom = np.array([[0, 0, 0], [10, 0, 0], [10, 1, 0], [0, 1, 0]], dtype=float)
+        r = VolumeCalculator(top, bottom, stitching=False, work_type="grading", grid_resolution=0.2).calculate()
+        assert "error" not in r
+        assert r["top_area_3d"] == pytest.approx(10.0 * np.sqrt(2.0), abs=0.1)
+        assert r["grid_dx"] != pytest.approx(r["grid_dy"])
+
+    def test_custom_tin_interpolator_failure_does_not_fill_excluded(self):
+        """Round-3 P0-2: сбой LinearTriInterpolator не подменяет пользовательский TIN выпуклой оболочкой."""
+        from unittest.mock import patch
+
+        top = np.array([[0, 0, 2], [2, 0, 2], [2, 2, 2], [0, 2, 2], [1, 1, 2]], dtype=float)
+        bottom = np.array([[0, 0, 0], [2, 0, 0], [2, 2, 0], [0, 2, 0]], dtype=float)
+        tri = np.array([[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]])
+        c = VolumeCalculator(top, bottom, stitching=False, work_type="grading", grid_resolution=0.05)
+        normal = c.calculate_with_custom_tin(top[:, :2], tri, {0}, pts_3d=top, tin_surface="top")
+        assert "error" not in normal
+        with patch("volume_engine.mtri.LinearTriInterpolator", side_effect=ValueError("synthetic failure")):
+            failed = c.calculate_with_custom_tin(top[:, :2], tri, {0}, pts_3d=top, tin_surface="top")
+        assert "error" in failed or abs(failed["v_net"] - normal["v_net"]) < 0.1
+
+    def test_custom_tin_flat_overlap_area_matches_3d_area(self):
+        """Round-3 P1-1: для плоской поверхности в strict custom TIN top_area_3d == area_2d перекрытия."""
+        top = np.array([[0, 0, 2], [2, 0, 2], [2, 1, 2], [0, 1, 2]], dtype=float)
+        bottom = np.array([[1, 0, 0], [3, 0, 0], [3, 1, 0], [1, 1, 0]], dtype=float)
+        r = VolumeCalculator(top, bottom, stitching=False, work_type="grading", grid_resolution=0.05).calculate_with_custom_tin(
+            top[:, :2], np.array([[0, 1, 2], [0, 2, 3]]), pts_3d=top, tin_surface="top"
+        )
+        assert "error" not in r
+        assert r["top_area_3d"] == pytest.approx(r["area_2d"], abs=0.05)
+
+    def test_narrow_overlap_distinguished_from_no_overlap(self):
+        """Round-3 P1-2: узкое перекрытие 0.01 м при шаге 0.2 м не называется отсутствием перекрытия."""
+        top = np.array([[0, 0, 2], [10, 0, 2], [10, 1, 2], [0, 1, 2]], dtype=float)
+        bottom = np.array([[9.99, 0, 0], [19.99, 0, 0], [19.99, 1, 0], [9.99, 1, 0]], dtype=float)
+        r = VolumeCalculator(top, bottom, stitching=False, work_type="grading", grid_resolution=0.2).calculate()
+        if "error" in r:
+            assert "не имеют общей области" not in r["error"].lower()
+            assert "разрешение сетки" in r["error"].lower()
+        else:
+            assert r["area_2d"] == pytest.approx(0.01, abs=0.003)
+
+    def test_overlap_outside_work_boundary_reports_no_overlap(self):
+        """Round-4 P1: перекрытие вне рабочего контура не диагностируется как недостаточное разрешение."""
+        top = np.array([[0, 0, 2], [1, 0, 2], [1, 1, 2], [0, 1, 2]], dtype=float)
+        bot = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], dtype=float)
+        b = np.array([[2, 0, 0], [3, 0, 0], [3, 1, 0], [2, 1, 0]], dtype=float)
+        r = VolumeCalculator(top, bot, b, stitching=False, work_type="grading", grid_resolution=0.05).calculate()
+        assert "error" in r
+        assert "недостаточное разрешение" not in r["error"].lower()
+
+    def test_concave_boundary_notch_not_reported_as_low_resolution(self):
+        """Round-5 P1: перекрытие внутри выреза L-образного контура не диагностируется как недостаточное разрешение."""
+        b = np.array([[0, 0, 0], [3, 0, 0], [3, 1, 0], [1, 1, 0], [1, 3, 0], [0, 3, 0]], dtype=float)
+        top = np.array([[1.3, 1.3, 2], [1.7, 1.3, 2], [1.7, 1.7, 2], [1.3, 1.7, 2]], dtype=float)
+        bot = np.array([[1.3, 1.3, 0], [1.7, 1.3, 0], [1.7, 1.7, 0], [1.3, 1.7, 0]], dtype=float)
+        r = VolumeCalculator(top, bot, b, stitching=False, work_type="grading").calculate()
+        assert "error" in r
+        assert "недостаточное разрешение" not in r["error"].lower()
+
+    def test_self_intersecting_boundary_rejected_both_apis(self):
+        """Round-6 P1: самопересекающийся контур отклоняется в обоих API, закрытое и вогнутое кольца — принимаются."""
+        bowtie = np.array([[0, 0, 0], [3, 3, 0], [0, 3, 0], [2, 0, 0]], dtype=float)
+        top = np.array([[0, 0, 2], [3, 0, 2], [3, 3, 2], [0, 3, 2]], dtype=float)
+        bot = np.array([[0, 0, 0], [3, 0, 0], [3, 3, 0], [0, 3, 0]], dtype=float)
+        calc = VolumeCalculator(top, bot, bowtie, stitching=False, work_type="grading")
+        assert "error" in calc.calculate()
+        assert "error" in calc.calculate_with_custom_tin(top[:, :2], np.array([[0, 1, 2], [0, 2, 3]]), pts_3d=top, tin_surface="top")
+
+        # Закрытое простое кольцо (первая == последняя вершина) допустимо
+        closed = np.array([[0, 0, 0], [3, 0, 0], [3, 3, 0], [0, 3, 0], [0, 0, 0]], dtype=float)
+        assert "error" not in VolumeCalculator(top, bot, closed, stitching=False, work_type="grading").calculate()
+
+        # Вогнутое простое кольцо в обоих направлениях допустимо
+        l_shape = np.array([[0, 0, 0], [3, 0, 0], [3, 1, 0], [1, 1, 0], [1, 3, 0], [0, 3, 0]], dtype=float)
+        assert "error" not in VolumeCalculator(top, bot, l_shape, stitching=False, work_type="grading").calculate()
+        assert "error" not in VolumeCalculator(top, bot, l_shape[::-1], stitching=False, work_type="grading").calculate()
 

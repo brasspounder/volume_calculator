@@ -58,8 +58,8 @@ def create_mock_app():
 
 class TestV1Improvements:
     def test_version_bumped_to_1_0_1(self):
-        """Проверка версии 1.0.1"""
-        assert __version__ == "1.0.1"
+        """Проверка актуальной версии приложения"""
+        assert __version__ == "1.1.1"
 
     def test_segments_intersect(self):
         """Проверка пересечения отрезков"""

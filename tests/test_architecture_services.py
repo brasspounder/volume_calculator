@@ -115,3 +115,71 @@ def test_project_storage_folder_utils():
     assert ProjectStorageService.strip_date_from_folder_name("Карьер_15.09.2026") == "Карьер"
     assert ProjectStorageService.strip_date_from_folder_name("Карьер") == "Карьер"
 
+
+def test_project_storage_failed_replace_preserves_primary(tmp_path):
+    import json
+    import os
+    from unittest.mock import patch
+    from project_storage import ProjectStorageService
+
+    proj_file = tmp_path / "project.volproj"
+    proj_file.write_text('{"points":[1]}', encoding="utf-8")
+
+    orig_replace = os.replace
+
+    def mock_replace(src, dst):
+        if str(src).endswith(".tmp"):
+            raise OSError("synthetic write failure")
+        return orig_replace(src, dst)
+
+    with patch("project_storage.os.replace", side_effect=mock_replace):
+        assert ProjectStorageService.save_project_file(str(proj_file), {"points": [2]}) is False
+
+    assert proj_file.exists()
+    assert json.loads(proj_file.read_text(encoding="utf-8")) == {"points": [1]}
+
+
+def test_project_storage_wrong_json_type_falls_back_to_bak(tmp_path):
+    from project_storage import ProjectStorageService
+
+    proj_file = tmp_path / "project.volproj"
+    proj_file.write_text("[]", encoding="utf-8")
+    (tmp_path / "project.volproj.bak").write_text('{"points":[1]}', encoding="utf-8")
+
+    assert ProjectStorageService.load_project_file(str(proj_file)) == {"points": [1]}
+
+
+def test_project_storage_recovery_save_preserves_last_good_backup(tmp_path):
+    from project_storage import ProjectStorageService
+
+    proj_file = tmp_path / "project.volproj"
+    proj_file.write_text("invalid json", encoding="utf-8")
+    bak_file = tmp_path / "project.volproj.bak"
+    bak_file.write_text('{"points":[1]}', encoding="utf-8")
+
+    assert ProjectStorageService.load_project_file(str(proj_file)) == {"points": [1]}
+    assert ProjectStorageService.save_project_file(str(proj_file), {"points": [2]}) is True
+    assert bak_file.read_text(encoding="utf-8") == '{"points":[1]}'
+    assert ProjectStorageService.load_project_file(str(proj_file)) == {"points": [2]}
+
+
+def test_project_storage_unreadable_primary_uses_backup(tmp_path):
+    import builtins
+    from unittest.mock import patch
+    from project_storage import ProjectStorageService
+
+    proj_file = tmp_path / "test.volproj"
+    proj_file.write_text('{"points":[1]}', encoding="utf-8")
+    bak_file = tmp_path / "test.volproj.bak"
+    bak_file.write_text('{"points":[2]}', encoding="utf-8")
+
+    orig_open = builtins.open
+
+    def mock_open(path, *args, **kwargs):
+        if str(path) == str(proj_file):
+            raise PermissionError("synthetic read lock")
+        return orig_open(path, *args, **kwargs)
+
+    with patch("project_storage.open", side_effect=mock_open):
+        assert ProjectStorageService.load_project_file(str(proj_file)) == {"points": [2]}
+

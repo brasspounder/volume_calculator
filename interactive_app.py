@@ -358,6 +358,8 @@ class VolumeApp(_AppBase):
         self._tin_patches = []             # список MplPolygon патчей для быстрой подсветки
         self._tin_updating_selection = False # флаг блокировки рекурсивных событий Treeview
         self._tin_custom_simplices = None  # пользовательская триангуляция (после переброски рёбер)
+        self._tin_custom_surface = None
+        self._tin_excluded_by_surface = {}
         self._diff_colorbar = None         # сохранённый colorbar картограммы мощности
         self._suppress_tab_switch = False  # подавление перехода на картограмму при авто-расчёте
         self._tin_table_visible = True     # видимость таблицы треугольников на вкладке TIN
@@ -381,6 +383,10 @@ class VolumeApp(_AppBase):
         self._contours_pan_start = None
         self._contours_pan_dragged = False
         self._auto_save_timer = None
+        self._auto_save_dirty = False
+        self._current_project_file_path = None
+        self._startup_auto_load_timer = None
+        self._startup_selection_gen = 0
         self._boundary_calc_timer = None
 
         # Быстрые постоянные графические элементы 2D схемы
@@ -2500,36 +2506,50 @@ class VolumeApp(_AppBase):
 
     def _get_contours_data(self):
         """Возвращает данные для построения горизонталей:
-        1. Если выполнен расчет объема (self.calc_results) и есть контур (len(self.boundary_indices) >= 3),
-           возвращает расчетную сетку и полигон сшивания.
+        1. Если выполнен валидный расчёт объема (self.calc_results), возвращает расчётную сетку и полигон.
         2. Иначе строит сетку напрямую по имеющимся точкам съемки (self.points), независимо от наличия контура.
         """
         if not self.points or len(self.points) < 3:
             return None
 
-        # 1. Если есть готовый расчет объема внутри контура
-        if getattr(self, "calc_results", None) is not None and len(getattr(self, "boundary_indices", [])) >= 3:
-            r = self.calc_results
-            gx = r.get("grid_x")
-            gy = r.get("grid_y")
-            z_top = r.get("z_top_grid")
-            z_bot = r.get("z_bot_grid")
+        # 1. Если есть валидный готовый расчёт объема (в том числе с автоматическим контуром)
+        calc_res = getattr(self, "calc_results", None)
+        if isinstance(calc_res, dict) and "error" not in calc_res:
+            gx = calc_res.get("grid_x")
+            gy = calc_res.get("grid_y")
+            z_top = calc_res.get("z_top_grid")
+            z_bot = calc_res.get("z_bot_grid")
             if gx is not None and gy is not None:
                 return {
                     "grid_x": gx,
                     "grid_y": gy,
                     "z_top_grid": z_top,
                     "z_bot_grid": z_bot,
-                    "boundary": r.get("boundary"),
+                    "boundary": calc_res.get("boundary"),
                     "is_single_survey": False,
                 }
 
-        # 2. Если контур не задан или расчет объема еще не выполнялся —
+        # 2. Если расчёт объема еще не выполнялся —
         # строим интерполированную сетку напрямую по имеющимся точкам съемки
         cache = getattr(self, "_raw_contours_cache", None)
         pts_len = len(self.points)
-        bnd_len = len(getattr(self, "boundary_indices", []))
-        if cache is not None and cache.get("pts_len") == pts_len and cache.get("bnd_len") == bnd_len:
+        bnd_tuple = tuple(getattr(self, "boundary_indices", []))
+        bnd_len = len(bnd_tuple)
+        is_two = self._is_two_surfaces()
+        geom_sig = None
+        if pts_len <= 20000:
+            geom_sig = (
+                is_two,
+                bnd_tuple,
+                tuple((float(p.x), float(p.y), float(p.h), str(getattr(p, "surface_type", "auto"))) for p in self.points),
+            )
+        if (
+            cache is not None
+            and cache.get("pts_len") == pts_len
+            and cache.get("bnd_len") == bnd_len
+            and geom_sig is not None
+            and cache.get("geom_sig") == geom_sig
+        ):
             return cache.get("data")
 
         try:
@@ -2550,14 +2570,13 @@ class VolumeApp(_AppBase):
             gy = np.arange(min_y, max_y + res, res)
             grid_x, grid_y = np.meshgrid(gx, gy)
 
-            is_two = self._is_two_surfaces()
             top_indices = [i for i, p in enumerate(self.points) if p.surface_type == "top"]
             bot_indices = [i for i, p in enumerate(self.points) if p.surface_type == "bottom"]
             has_two_explicit = (len(top_indices) >= 3 and len(bot_indices) >= 3)
 
             boundary = None
-            if len(getattr(self, "boundary_indices", [])) >= 3:
-                boundary = np.array([[self.points[i].x, self.points[i].y] for i in self.boundary_indices if 0 <= i < len(self.points)])
+            if bnd_len >= 3:
+                boundary = np.array([[self.points[i].x, self.points[i].y] for i in bnd_tuple if 0 <= i < pts_len])
 
             if is_two or has_two_explicit:
                 interp_top = LinearNDInterpolator(np.column_stack((pts_x[top_indices], pts_y[top_indices])), pts_h[top_indices])
@@ -2583,6 +2602,7 @@ class VolumeApp(_AppBase):
             self._raw_contours_cache = {
                 "pts_len": pts_len,
                 "bnd_len": bnd_len,
+                "geom_sig": geom_sig,
                 "data": data,
             }
             return data
@@ -2705,7 +2725,7 @@ class VolumeApp(_AppBase):
         z_max_total = float(np.max(merged_z))
         delta_z = max(z_max_total - z_min_total, 0.01)
 
-        # Определение шага горизонталей
+        # Определение шага горизонталей (общая логика с DXF-экспортом)
         step_str = self.cbo_contour_step.get() if (hasattr(self, "cbo_contour_step") and self.cbo_contour_step is not None) else "Авто"
         if step_str == "Авто" or not step_str:
             if delta_z <= 0.6:
@@ -2724,11 +2744,12 @@ class VolumeApp(_AppBase):
                 c_step = 5.0
         else:
             try:
-                c_step = float(step_str.replace(",", "."))
-                if c_step <= 0:
+                c_step = float(str(step_str).replace(",", "."))
+                if not math.isfinite(c_step) or c_step <= 0:
                     c_step = 0.5
             except Exception:
                 c_step = 0.5
+        self.contour_step = c_step
 
         # Формирование инфо-строки
         stat_parts = [f"Шаг h = {c_step:g} м"]
@@ -3031,37 +3052,48 @@ class VolumeApp(_AppBase):
         except Exception:
             pass
 
-        # 2. Миграция файлов проектов из корня
-        for vf in glob.glob(os.path.join(cur_dir, "*.volproj*")):
-            base_name = os.path.basename(vf).split(".")[0]
-            proj_name, target_dir = self._create_project_folder(base_name)
-            dest = os.path.join(target_dir, os.path.basename(vf))
-            try:
-                if os.path.exists(vf) and not os.path.exists(dest):
-                    shutil.move(vf, dest)
-            except Exception:
-                pass
+        # 2. Миграция файлов проектов и координат из корня ГРУППАМИ по базовому имени
+        # (чтобы Survey.volproj, Survey.volproj.bak и Survey.txt оказались в ОДНОЙ папке)
+        groups: dict[str, list[str]] = {}
 
-        # 3. Миграция текстовых файлов координат из корня
+        def _legacy_base_name(filename: str) -> str:
+            low = filename.lower()
+            for suffix in (".volproj.bak", ".volproj.tmp", ".volproj", "_volume_report.txt"):
+                if low.endswith(suffix):
+                    return filename[: -len(suffix)]
+            return os.path.splitext(filename)[0]
+
+        for vf in glob.glob(os.path.join(cur_dir, "*.volproj*")):
+            if not os.path.isfile(vf):
+                continue
+            fn = os.path.basename(vf)
+            base = _legacy_base_name(fn)
+            groups.setdefault(base, []).append(vf)
+
         for ext in ["*.txt", "*.csv", "*.dat", "*.xyz", "*.pts"]:
             for tf in glob.glob(os.path.join(cur_dir, ext)):
+                if not os.path.isfile(tf):
+                    continue
                 fn = os.path.basename(tf)
                 if fn.lower() in ignored_files:
                     continue
-                if fn.endswith("_volume_report.txt"):
-                    base_name = fn.replace("_volume_report.txt", "")
-                else:
-                    base_name = os.path.splitext(fn)[0]
-                proj_name, target_dir = self._create_project_folder(base_name)
-                dest = os.path.join(target_dir, fn)
+                base = _legacy_base_name(fn)
+                groups.setdefault(base, []).append(tf)
+
+        for base_name, files in groups.items():
+            if not files:
+                continue
+            proj_name, target_dir = self._create_project_folder(base_name)
+            for src_path in files:
+                dest = os.path.join(target_dir, os.path.basename(src_path))
                 try:
-                    if os.path.exists(tf) and not os.path.exists(dest):
-                        shutil.move(tf, dest)
+                    if os.path.exists(src_path) and not os.path.exists(dest):
+                        shutil.move(src_path, dest)
                 except Exception:
                     pass
 
 
-    def _scan_saved_projects(self):
+    def _scan_saved_projects(self, auto_select: bool = True):
         """Сканирует папку Projects и отображает проекты по названиям папок"""
         proj_root = get_projects_dir()
         self._project_folders = {}  # folder_name -> folder_path
@@ -3077,22 +3109,50 @@ class VolumeApp(_AppBase):
         self.cbo_projects.configure(values=folder_names)
 
         # Если есть проекты и ничего не выбрано — выбираем проект и автоматически загружаем его
+        # только при разрешённом auto_select и отсутствии активного/несохранённого проекта в памяти
         if folder_names:
             cur_sel = self.cbo_projects.get()
             if not cur_sel or cur_sel not in folder_names:
-                last_proj = self._get_last_active_project_name()
-                if last_proj and last_proj in folder_names:
-                    target_proj = last_proj
-                else:
-                    try:
-                        target_proj = max(folder_names, key=lambda fn: os.path.getmtime(self._project_folders[fn]))
-                    except Exception:
-                        target_proj = folder_names[0]
+                if (
+                    auto_select
+                    and not getattr(self, "_auto_save_dirty", False)
+                    and not getattr(self, "_current_file_path", None)
+                ):
+                    last_proj = self._get_last_active_project_name()
+                    if last_proj and last_proj in folder_names:
+                        target_proj = last_proj
+                    else:
+                        try:
+                            target_proj = max(folder_names, key=lambda fn: os.path.getmtime(self._project_folders[fn]))
+                        except Exception:
+                            target_proj = folder_names[0]
 
-                self.cbo_projects.set(target_proj)
-                if target_proj in self._project_folders:
-                    self._update_files_combobox_for_project(self._project_folders[target_proj])
-                self.after(50, lambda p=target_proj: self._on_cbo_project_selected(p))
+                    self.cbo_projects.set(target_proj)
+                    if target_proj in self._project_folders:
+                        self._update_files_combobox_for_project(self._project_folders[target_proj])
+                    old_startup_tid = getattr(self, "_startup_auto_load_timer", None)
+                    if old_startup_tid is not None and hasattr(self, "after_cancel"):
+                        try:
+                            self.after_cancel(old_startup_tid)
+                        except Exception:
+                            pass
+                        self._startup_auto_load_timer = None
+                    gen = getattr(self, "_startup_selection_gen", 0) + 1
+                    self._startup_selection_gen = gen
+
+                    def _deferred_startup_load(p=target_proj, expected_gen=gen):
+                        self._startup_auto_load_timer = None
+                        if getattr(self, "_startup_selection_gen", expected_gen) != expected_gen:
+                            return
+                        if getattr(self, "_auto_save_dirty", False) or getattr(self, "_current_file_path", None):
+                            return
+                        if hasattr(self.cbo_projects, "get") and self.cbo_projects.get() != p:
+                            return
+                        if p not in getattr(self, "_project_folders", {}):
+                            return
+                        self._on_cbo_project_selected(p)
+
+                    self._startup_auto_load_timer = self.after(50, _deferred_startup_load)
             else:
                 self._update_files_combobox_for_project(self._project_folders[cur_sel])
         else:
@@ -3121,11 +3181,30 @@ class VolumeApp(_AppBase):
 
     def _on_cbo_project_selected(self, value):
         """При выборе папки проекта в списке автоматически загружает его"""
+        self._startup_selection_gen = getattr(self, "_startup_selection_gen", 0) + 1
+        old_startup_tid = getattr(self, "_startup_auto_load_timer", None)
+        if old_startup_tid is not None and hasattr(self, "after_cancel"):
+            try:
+                self.after_cancel(old_startup_tid)
+            except Exception:
+                pass
+            self._startup_auto_load_timer = None
         proj_name = value if value else self.cbo_projects.get()
         if proj_name and proj_name in self._project_folders:
             folder_path = self._project_folders[proj_name]
-            self._update_files_combobox_for_project(folder_path)
-            self.load_project_from_folder(folder_path)
+            if self.load_project_from_folder(folder_path):
+                self._update_files_combobox_for_project(folder_path)
+            else:
+                cur_dir = getattr(self, "_current_project_dir", None)
+                prev_name = ""
+                if cur_dir:
+                    cur_norm = os.path.normcase(os.path.abspath(cur_dir))
+                    for name, path in getattr(self, "_project_folders", {}).items():
+                        if os.path.normcase(os.path.abspath(path)) == cur_norm:
+                            prev_name = name
+                            break
+                if hasattr(self.cbo_projects, "set"):
+                    self.cbo_projects.set(prev_name)
 
     def _open_project_folder(self):
         """Открывает папку текущего проекта в Проводнике Windows"""
@@ -3201,19 +3280,41 @@ class VolumeApp(_AppBase):
     def _on_file_drop(self, event):
         """Обработчик перетаскивания файла координат на окно программы (Drag & Drop).
         Поведение идентично импорту через диалог: создаётся папка проекта, файл копируется."""
-        raw = event.data.strip()
-        # tkinterdnd2 возвращает пути в фигурных скобках если есть пробелы, или через пробелы
-        # Парсим первый файл из списка
-        if raw.startswith("{"):
-            # Формат: {path1} {path2} ...
-            end = raw.find("}")
-            f = raw[1:end].strip() if end != -1 else raw.strip("{}")
-        else:
-            # Несколько файлов через пробел — берём первый
-            f = raw.split()[0]
+        raw = str(getattr(event, "data", "") or "").strip()
+        if not raw:
+            return
+
+        # Парсим список файлов (Tcl/Tk splitlist корректно обрабатывает пути в фигурных скобках с пробелами)
+        f = ""
+        try:
+            tk_obj = getattr(self, "tk", None)
+            if tk_obj is not None and hasattr(tk_obj, "splitlist"):
+                items = list(tk_obj.splitlist(raw))
+                if items:
+                    f = str(items[0]).strip()
+        except Exception:
+            f = ""
+
+        if not f:
+            if raw.startswith("{"):
+                end = raw.find("}")
+                f = raw[1:end].strip() if end != -1 else raw.strip("{}")
+            else:
+                parts = raw.split()
+                f = parts[0] if parts else ""
 
         if not f or not os.path.isfile(f):
             messagebox.showwarning("Drag & Drop", f"Не удалось прочитать файл:\n{f}")
+            return
+
+        allowed_exts = {".txt", ".csv", ".dat", ".xyz", ".pts", ".dxf"}
+        ext = os.path.splitext(f)[1].lower()
+        if ext not in allowed_exts:
+            messagebox.showwarning(
+                "Drag & Drop",
+                f"Неподдерживаемый формат файла ({ext or 'без расширения'}):\n{os.path.basename(f)}\n\n"
+                f"Поддерживаются: {', '.join(sorted(allowed_exts))}",
+            )
             return
 
         # Стандартная схема импорта — та же что в _open_file_dialog
@@ -3228,11 +3329,10 @@ class VolumeApp(_AppBase):
                 messagebox.showerror("Ошибка", f"Не удалось скопировать файл в проект:\n{e}")
                 return
 
-        self._scan_saved_projects()
-        self.cbo_projects.set(proj_name)
-        self._current_project_dir = target_dir
-        self._update_files_combobox_for_project(target_dir)
-        self.load_file(dest_file)
+        if self.load_file(dest_file) is not False:
+            self._scan_saved_projects()
+            self.cbo_projects.set(proj_name)
+            self._update_files_combobox_for_project(target_dir)
 
     def _open_file_dialog(self):
         """Импорт внешнего файла координат или чертежа DXF и создание новой папки проекта в Projects"""
@@ -3260,11 +3360,10 @@ class VolumeApp(_AppBase):
                 messagebox.showerror("Ошибка", f"Не удалось скопировать файл в проект:\n{e}")
                 return
 
-        self._scan_saved_projects()
-        self.cbo_projects.set(proj_name)
-        self._current_project_dir = target_dir
-        self._update_files_combobox_for_project(target_dir)
-        self.load_file(dest_file)
+        if self.load_file(dest_file) is not False:
+            self._scan_saved_projects()
+            self.cbo_projects.set(proj_name)
+            self._update_files_combobox_for_project(target_dir)
 
     def _open_dxf_import_dialog(self):
         """Диалог выбора и импорта чертежа AutoCAD DXF с автоматическим определением слоев"""
@@ -3287,11 +3386,10 @@ class VolumeApp(_AppBase):
                 messagebox.showerror("Ошибка", f"Не удалось скопировать DXF в проект:\n{e}")
                 return
 
-        self._scan_saved_projects()
-        self.cbo_projects.set(proj_name)
-        self._current_project_dir = target_dir
-        self._update_files_combobox_for_project(target_dir)
-        self.load_file(dest_file)
+        if self.load_file(dest_file) is not False:
+            self._scan_saved_projects()
+            self.cbo_projects.set(proj_name)
+            self._update_files_combobox_for_project(target_dir)
 
     def _open_separate_files_dialog(self):
         f_top = filedialog.askopenfilename(
@@ -3361,8 +3459,6 @@ class VolumeApp(_AppBase):
             )
             return
 
-        self.calc_results = None
-        self._is_separate_surfaces = True
         for p in pts_top:
             p.surface_type = "top"
         for p in pts_bot:
@@ -3371,16 +3467,51 @@ class VolumeApp(_AppBase):
         base_name = f"{os.path.splitext(os.path.basename(f_top))[0]}_комплекс"
         proj_name, target_dir = self._create_project_folder(base_name)
 
-        dest_top = os.path.join(target_dir, os.path.basename(f_top))
-        dest_bot = os.path.join(target_dir, os.path.basename(f_bot))
+        top_name = os.path.basename(f_top)
+        bot_name = os.path.basename(f_bot)
+        if top_name.lower() == bot_name.lower():
+            top_name = f"top_{top_name}"
+            bot_name = f"bot_{bot_name}"
+
+        dest_top = os.path.join(target_dir, top_name)
+        dest_bot = os.path.join(target_dir, bot_name)
         try:
             if os.path.abspath(f_top) != os.path.abspath(dest_top):
                 shutil.copy2(f_top, dest_top)
             if os.path.abspath(f_bot) != os.path.abspath(dest_bot):
                 shutil.copy2(f_bot, dest_bot)
-        except Exception:
-            pass
+        except Exception as e:
+            messagebox.showerror("Ошибка импорта", f"Не удалось скопировать исходные файлы в проект:\n{e}")
+            return
 
+        # Сохраняем прежний проект перед переключением (если есть отложенное/несохранённое автосохранение)
+        has_pending = getattr(self, "_auto_save_timer", None) is not None
+        is_dirty = bool(getattr(self, "_auto_save_dirty", False))
+        if has_pending or is_dirty:
+            if has_pending:
+                try:
+                    self.after_cancel(self._auto_save_timer)
+                except Exception:
+                    pass
+                self._auto_save_timer = None
+            self._auto_save_dirty = True
+            cur_path = getattr(self, "_current_file_path", None)
+            if cur_path:
+                try:
+                    save_ok = self.save_project_state(cur_path)
+                except Exception:
+                    save_ok = False
+                if save_ok is False:
+                    self._auto_save_dirty = True
+                    messagebox.showerror("Ошибка", "Не удалось сохранить текущий проект перед открытием нового.")
+                    return
+                self._auto_save_dirty = False
+            else:
+                self._auto_save_dirty = False
+
+        self._reset_all_caches_for_new_project()
+        self.calc_results = None
+        self._is_separate_surfaces = True
         self.points = pts_top + pts_bot
         self._current_project_dir = target_dir
         self._current_file_path = dest_top
@@ -3390,8 +3521,18 @@ class VolumeApp(_AppBase):
 
         self.lbl_file_info.configure(text=f"{proj_name} (Верх: {len(pts_top)}, Низ: {len(pts_bot)})")
         self._update_all_views(reset_view=True)
-        self.save_project_state(self._current_file_path)
-        self._scan_saved_projects()
+        try:
+            save_ok = self.save_project_state(self._current_file_path)
+        except Exception:
+            save_ok = False
+        if save_ok is False:
+            self._auto_save_dirty = True
+            messagebox.showerror(
+                "Ошибка сохранения",
+                "Данные загружены в память, но не удалось сохранить файл проекта на диск.\n"
+                "Проверьте права доступа или блокировку файла и повторите сохранение."
+            )
+        self._scan_saved_projects(auto_select=False)
         self.cbo_projects.set(proj_name)
         if len(self.boundary_indices) >= 3:
             self._schedule_boundary_calc(300)
@@ -3406,6 +3547,7 @@ class VolumeApp(_AppBase):
 
     def _schedule_auto_save(self, delay_ms: int = 1500):
         """Отложенное автосохранение проекта с дебаунсингом для исключения лагов UI при кликах"""
+        self._auto_save_dirty = True
         if getattr(self, "_auto_save_timer", None) is not None:
             try:
                 self.after_cancel(self._auto_save_timer)
@@ -3415,9 +3557,19 @@ class VolumeApp(_AppBase):
         self._auto_save_timer = self.after(delay_ms, self._execute_delayed_auto_save)
 
     def _execute_delayed_auto_save(self):
+        had_pending = (getattr(self, "_auto_save_timer", None) is not None) or bool(getattr(self, "_auto_save_dirty", False))
         self._auto_save_timer = None
-        if getattr(self, "_current_file_path", None):
-            self.save_project_state(self._current_file_path)
+        cur_path = getattr(self, "_current_file_path", None)
+        if cur_path and (getattr(self, "points", None) or had_pending):
+            if had_pending:
+                self._auto_save_dirty = True
+            try:
+                save_ok = self.save_project_state(cur_path)
+            except Exception:
+                save_ok = False
+            self._auto_save_dirty = (save_ok is False)
+        elif not cur_path:
+            self._auto_save_dirty = False
 
     def _schedule_boundary_calc(self, delay_ms: int = 400):
         """Отложенный авто-расчет объема при редактировании контура (дебаунсинг серии кликов)."""
@@ -3431,14 +3583,31 @@ class VolumeApp(_AppBase):
 
     def _execute_delayed_boundary_calc(self):
         self._boundary_calc_timer = None
-        if len(getattr(self, "boundary_indices", [])) >= 3:
+        has_boundary = len(self.__dict__.get("boundary_indices") or []) >= 3
+        is_two_surfs = False
+        if not has_boundary:
+            is_two_fn = getattr(type(self), "_is_two_surfaces", None)
+            if callable(is_two_fn):
+                try:
+                    is_two_surfs = bool(self._is_two_surfaces())
+                except Exception:
+                    is_two_surfs = False
+        if has_boundary or is_two_surfs:
             self._calc_boundary_silent()
-            current_tab = self.tabview.get() if hasattr(self, "tabview") else None
-            if current_tab == self.TAB_2D:
+            tabview_w = self.__dict__.get("tabview")
+            current_tab = tabview_w.get() if tabview_w is not None else None
+            if current_tab == self.__dict__.get("TAB_2D", getattr(type(self), "TAB_2D", None)):
                 self._redraw_2d(reset_view=False)
 
     def _get_project_file_path(self, filepath: str) -> str:
         if self._current_project_dir:
+            cur_dir_norm = os.path.normcase(os.path.abspath(self._current_project_dir))
+            active_proj = getattr(self, "_current_project_file_path", None)
+            if active_proj and os.path.normcase(os.path.abspath(os.path.dirname(active_proj))) == cur_dir_norm:
+                return active_proj
+            if filepath and filepath.lower().endswith(".volproj"):
+                if os.path.normcase(os.path.abspath(os.path.dirname(filepath))) == cur_dir_norm:
+                    return filepath
             folder_name = os.path.basename(self._current_project_dir)
             # Имя .volproj файла — без даты, чтобы файлы не засорялись датами
             file_base = self._strip_date_from_folder_name(folder_name) or folder_name
@@ -3447,13 +3616,20 @@ class VolumeApp(_AppBase):
         return base + ".volproj"
 
     def save_project_state(self, filepath: str = None) -> bool:
-        if not self.points:
-            return False
-
         if not filepath and self._current_file_path:
             filepath = self._current_file_path
         if not filepath:
             return False
+
+        # Не создаём пустой .volproj при отсутствии точек, если проект не был изменён и не существует на диске
+        if (
+            not self.points
+            and not getattr(self, "_auto_save_dirty", False)
+            and getattr(self, "_auto_save_timer", None) is None
+        ):
+            proj_candidate = self._get_project_file_path(filepath)
+            if not os.path.exists(proj_candidate):
+                return False
 
         proj_path = self._get_project_file_path(filepath)
         temp_path = proj_path + ".tmp"
@@ -3480,10 +3656,22 @@ class VolumeApp(_AppBase):
         }
 
 
-        return ProjectStorageService.save_project_file(proj_path, data)
+        save_ok = ProjectStorageService.save_project_file(proj_path, data)
+        self._auto_save_dirty = (save_ok is False)
+        return save_ok
 
     def _reset_all_caches_for_new_project(self):
         """Полный сброс всех кешей, триангуляций и состояний при переключении или загрузке нового проекта"""
+        self._auto_save_dirty = False
+        self._current_project_file_path = None
+        self._startup_selection_gen = self.__dict__.get("_startup_selection_gen", 0) + 1
+        old_startup_tid = self.__dict__.get("_startup_auto_load_timer")
+        if old_startup_tid is not None and callable(getattr(type(self), "after_cancel", None)):
+            try:
+                self.after_cancel(old_startup_tid)
+            except Exception:
+                pass
+            self._startup_auto_load_timer = None
         self.calc_results = None
         self._selected_points.clear()
         self._undo_stack.clear()
@@ -3499,7 +3687,17 @@ class VolumeApp(_AppBase):
         self._points_kdtree = None
         self._points_coords_len = 0
         self._tin_excluded = set()
+        old_bcalc_tid = self.__dict__.get("_boundary_calc_timer")
+        if old_bcalc_tid is not None and hasattr(self, "after_cancel"):
+            try:
+                self.after_cancel(old_bcalc_tid)
+            except Exception:
+                pass
+            self._boundary_calc_timer = None
         self._tin_custom_simplices = None
+        self._tin_custom_surface = None
+        self._tin_active_surface = None
+        self._tin_excluded_by_surface = {}
         self._tin_simplices = None
         self._tin_pts_2d = None
         self._tin_selected_idx = None
@@ -3537,42 +3735,58 @@ class VolumeApp(_AppBase):
     def _save_last_active_project_name(self, proj_name: str):
         if not proj_name or "pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST"):
             return
+        tmp_path = None
         try:
             cfg_p = self._get_app_config_path()
             cfg = {}
             if os.path.exists(cfg_p):
                 try:
                     with open(cfg_p, "r", encoding="utf-8") as f:
-                        cfg = json.load(f)
+                        loaded_cfg = json.load(f)
+                    if isinstance(loaded_cfg, dict):
+                        cfg = loaded_cfg
                 except Exception:
                     cfg = {}
             cfg["last_project"] = proj_name
-            with open(cfg_p, "w", encoding="utf-8") as f:
+            cfg_dir = os.path.dirname(os.path.abspath(cfg_p))
+            os.makedirs(cfg_dir, exist_ok=True)
+            tmp_path = cfg_p + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(cfg, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, cfg_p)
         except Exception:
-            pass
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
-    def load_project_from_folder(self, folder_path: str):
+    def load_project_from_folder(self, folder_path: str) -> bool:
         """Загружает проект из указанной папки Projects/<Name>/"""
-        self._current_project_dir = folder_path
         proj_name = os.path.basename(folder_path)
 
-        # 1. Ищем .volproj файл
-        volproj_files = glob.glob(os.path.join(folder_path, "*.volproj"))
+        # 1. Ищем .volproj файл или резервную копию .volproj.bak (backup-only recovery)
+        volproj_files = sorted(glob.glob(os.path.join(folder_path, "*.volproj")))
         if volproj_files:
-            self.load_project_from_file(volproj_files[0])
-            return
+            return bool(self.load_project_from_file(volproj_files[0]))
+
+        bak_files = sorted(glob.glob(os.path.join(folder_path, "*.volproj.bak")))
+        if bak_files:
+            primary_candidate = bak_files[0][:-4]  # убираем '.bak'
+            return bool(self.load_project_from_file(primary_candidate))
 
         # 2. Ищем файл координат
         coord_files = ProjectStorageService.list_coordinate_files(folder_path)
         if coord_files:
-            self.load_file(os.path.join(folder_path, coord_files[0]))
-            return
+            return bool(self.load_file(os.path.join(folder_path, coord_files[0])))
 
         messagebox.showinfo("Информация", f"В папке проекта '{proj_name}' не найдены файлы данных.")
+        return False
 
-    def load_project_from_file(self, proj_path: str):
-        """Загружает проект по пути к .volproj файлу"""
+    def load_project_from_file(self, proj_path: str) -> bool:
+        """Загружает проект по пути к .volproj файлу (транзакционно: при ошибке текущий проект не меняется)."""
         data = ProjectStorageService.load_project_file(proj_path)
 
         if data is None:
@@ -3591,51 +3805,193 @@ class VolumeApp(_AppBase):
                     self._scan_saved_projects()
                 except Exception as del_e:
                     messagebox.showerror("Ошибка", f"Не удалось удалить файл:\n{del_e}")
-            return
+            return False
 
         try:
-            source_file = data.get("source_file", "")
-            self._column_mapping = data.get("column_mapping", None)
             folder_path = os.path.dirname(proj_path)
-            self._current_project_dir = folder_path
 
-            source_path = os.path.join(folder_path, source_file) if source_file else proj_path
-            if not os.path.exists(source_path):
-                for ext in [".txt", ".csv", ".dat", ".TXT", ".CSV", ".DAT"]:
-                    cands = glob.glob(os.path.join(folder_path, f"*{ext}"))
-                    if cands:
-                        source_path = cands[0]
-                        break
+            def _parse_payload(payload):
+                if not isinstance(payload, dict):
+                    raise ValueError("Ожидался объект JSON (dict)")
 
-            pts = []
-            for p in data.get("points", []):
-                pts.append(
-                    GeoPoint(
-                        id=str(p.get("id", "")),
-                        x=float(p["x"]),
-                        y=float(p["y"]),
-                        h=float(p["h"]),
-                        surface_type=str(p.get("surface_type", "auto"))
+                source_file = str(payload.get("source_file", "") or "")
+                new_col_mapping = payload.get("column_mapping", None)
+
+                source_path = os.path.join(folder_path, source_file) if source_file else proj_path
+                if not os.path.exists(source_path):
+                    for ext in [".txt", ".csv", ".dat", ".TXT", ".CSV", ".DAT"]:
+                        cands = glob.glob(os.path.join(folder_path, f"*{ext}"))
+                        if cands:
+                            source_path = cands[0]
+                            break
+
+                raw_points = payload.get("points", [])
+                if not isinstance(raw_points, list):
+                    raise ValueError("Поле 'points' должно быть списком")
+
+                allowed_surfaces = {"auto", "top", "bottom", "boundary"}
+                pts = []
+                for p in raw_points:
+                    if not isinstance(p, dict):
+                        raise ValueError("Некорректная запись точки в файле проекта")
+                    xv = float(p["x"])
+                    yv = float(p["y"])
+                    hv = float(p["h"])
+                    if not (math.isfinite(xv) and math.isfinite(yv) and math.isfinite(hv)):
+                        raise ValueError("Точки проекта содержат неконечные координаты (NaN/Inf)")
+                    surf = str(p.get("surface_type", "auto"))
+                    if surf not in allowed_surfaces:
+                        raise ValueError(f"Недопустимый тип поверхности: {surf!r}")
+                    pts.append(
+                        GeoPoint(
+                            id=str(p.get("id", "")),
+                            x=xv,
+                            y=yv,
+                            h=hv,
+                            surface_type=surf,
+                        )
                     )
+
+                n_pts = len(pts)
+
+                def _strict_int(val, field_name: str) -> int:
+                    if isinstance(val, bool) or not isinstance(val, int):
+                        raise ValueError(f"Поле '{field_name}' должно содержать целые индексы")
+                    return val
+
+                raw_bounds = payload.get("boundary_indices", [])
+                if not isinstance(raw_bounds, list):
+                    raise ValueError("Поле 'boundary_indices' должно быть списком")
+                new_bounds = []
+                for b_item in raw_bounds:
+                    bi = _strict_int(b_item, "boundary_indices")
+                    if not (0 <= bi < n_pts):
+                        raise ValueError(f"Индекс границы вне диапазона: {bi}")
+                    new_bounds.append(bi)
+
+                raw_excluded = payload.get("tin_excluded", [])
+                if not isinstance(raw_excluded, list):
+                    raise ValueError("Поле 'tin_excluded' должно быть списком")
+                new_excluded = set(_strict_int(ei, "tin_excluded") for ei in raw_excluded)
+
+                raw_simplices = payload.get("tin_simplices", [])
+                if not isinstance(raw_simplices, list):
+                    raise ValueError("Поле 'tin_simplices' должно быть списком")
+                has_custom = bool(payload.get("has_custom_tin", False))
+                valid_simplices = []
+                if raw_simplices:
+                    for s in raw_simplices:
+                        if not isinstance(s, (list, tuple)) or len(s) != 3:
+                            raise ValueError("Некорректный треугольник в tin_simplices")
+                        tri = [_strict_int(v, "tin_simplices") for v in s]
+                        if not all(0 <= v < n_pts for v in tri) or len(set(tri)) < 3:
+                            raise ValueError(f"Индексы треугольника вне диапазона или вырождены: {tri}")
+                        valid_simplices.append(tri)
+
+                if has_custom and valid_simplices:
+                    if any(ei < 0 or ei >= len(valid_simplices) for ei in new_excluded):
+                        raise ValueError("Индекс исключённого треугольника вне диапазона")
+
+                return (
+                    source_path,
+                    new_col_mapping,
+                    pts,
+                    bool(payload.get("is_separate_surfaces", False)),
+                    new_bounds,
+                    new_excluded,
+                    has_custom,
+                    valid_simplices,
                 )
 
+            (
+                source_path,
+                new_col_mapping,
+                pts,
+                is_separate,
+                new_bounds,
+                new_excluded,
+                has_custom,
+                valid_simplices,
+            ) = _parse_payload(data)
+
+            # Сохраняем прежний проект, если есть отложенное или ранее не удавшееся автосохранение
+            has_pending = getattr(self, "_auto_save_timer", None) is not None
+            is_dirty = bool(getattr(self, "_auto_save_dirty", False))
+            commit_proj_path = proj_path
+            if has_pending or is_dirty:
+                if has_pending:
+                    try:
+                        self.after_cancel(self._auto_save_timer)
+                    except Exception:
+                        pass
+                    self._auto_save_timer = None
+                self._auto_save_dirty = True
+                cur_path = getattr(self, "_current_file_path", None)
+                if cur_path:
+                    try:
+                        save_ok = self.save_project_state(cur_path)
+                    except Exception:
+                        save_ok = False
+                    if save_ok is False:
+                        self._auto_save_dirty = True
+                        messagebox.showerror("Ошибка", "Не удалось сохранить текущий проект перед переключением.")
+                        return False
+                    self._auto_save_dirty = False
+
+                    # При перезагрузке того же самого проекта перечитываем именно успешно записанный снимок
+                    proj_abs = os.path.normcase(os.path.abspath(proj_path))
+                    cur_dir = getattr(self, "_current_project_dir", None)
+                    active_proj_file = getattr(self, "_current_project_file_path", None)
+                    saved_proj_path = None
+                    if hasattr(self, "_get_project_file_path"):
+                        try:
+                            saved_proj_path = self._get_project_file_path(cur_path)
+                        except Exception:
+                            saved_proj_path = None
+                    same_target = (
+                        (os.path.normcase(os.path.abspath(cur_path)) == proj_abs)
+                        or (bool(active_proj_file) and os.path.normcase(os.path.abspath(active_proj_file)) == proj_abs)
+                        or (bool(saved_proj_path) and os.path.normcase(os.path.abspath(saved_proj_path)) == proj_abs)
+                    )
+                    if (
+                        not same_target
+                        and not active_proj_file
+                        and not saved_proj_path
+                        and cur_dir
+                        and os.path.normcase(os.path.abspath(cur_dir)) == os.path.normcase(os.path.abspath(folder_path))
+                    ):
+                        if not cur_path.lower().endswith(".volproj"):
+                            same_target = True
+                    if same_target:
+                        refresh_path = saved_proj_path if saved_proj_path else proj_path
+                        refreshed = ProjectStorageService.load_project_file(refresh_path)
+                        if refreshed is None:
+                            raise ValueError("Не удалось перечитать сохранённый файл проекта")
+                        commit_proj_path = refresh_path
+                        (
+                            source_path,
+                            new_col_mapping,
+                            pts,
+                            is_separate,
+                            new_bounds,
+                            new_excluded,
+                            has_custom,
+                            valid_simplices,
+                        ) = _parse_payload(refreshed)
+                else:
+                    self._auto_save_dirty = False
+
+            # Транзакционный commit только после полной валидации
             self._reset_all_caches_for_new_project()
+            self._column_mapping = new_col_mapping
+            self._current_project_dir = folder_path
+            self._current_project_file_path = commit_proj_path
             self.points = pts
-            self._is_separate_surfaces = bool(data.get("is_separate_surfaces", False))
-            raw_bounds = data.get("boundary_indices", [])
-            self.boundary_indices = [int(i) for i in raw_bounds if 0 <= int(i) < len(self.points)]
-            self._tin_excluded = set(int(i) for i in data.get("tin_excluded", []))
+            self._is_separate_surfaces = is_separate
+            self.boundary_indices = new_bounds
+            self._tin_excluded = new_excluded
 
-            n_pts = len(self.points)
-            raw_simplices = data.get("tin_simplices", [])
-            has_custom = data.get("has_custom_tin", False)
-            valid_simplices = []
-            if raw_simplices:
-                for s in raw_simplices:
-                    if len(s) == 3 and all(0 <= int(v) < n_pts for v in s):
-                        valid_simplices.append([int(v) for v in s])
-
-            if has_custom and valid_simplices and len(valid_simplices) > 0:
+            if has_custom and valid_simplices:
                 self._tin_custom_simplices = [tuple(s) for s in valid_simplices]
                 self._tin_simplices = np.array(valid_simplices, dtype=int)
                 self._tin_dirty = False
@@ -3656,9 +4012,11 @@ class VolumeApp(_AppBase):
             # Авто-расчёт и переход на схему в плане при загрузке/смене проекта
             if len(self.boundary_indices) >= 3:
                 self.after(200, self._auto_calc_and_show_plan)
+            return True
 
         except Exception as e:
             messagebox.showerror("Ошибка", f"Не удалось загрузить данные проекта:\n{str(e)}")
+            return False
 
     def _delete_selected_project(self):
         """Удаляет выбранную папку проекта из Projects"""
@@ -3671,16 +4029,23 @@ class VolumeApp(_AppBase):
 
         if messagebox.askyesno("Подтверждение", f"Удалить папку проекта '{display_name}' и все файлы внутри?"):
             try:
-                shutil.rmtree(folder_path, ignore_errors=True)
-                self.points = []
-                self.boundary_indices = []
-                self.calc_results = None
-                self._current_file_path = None
-                self._current_project_dir = None
-                self._column_mapping = None
+                shutil.rmtree(folder_path)
+                if os.path.exists(folder_path):
+                    raise OSError(f"Папка проекта не была полностью удалена: {folder_path}")
+
+                cur_dir = getattr(self, "_current_project_dir", None)
+                if cur_dir and os.path.abspath(cur_dir) == os.path.abspath(folder_path):
+                    self.points = []
+                    self.boundary_indices = []
+                    self.calc_results = None
+                    self._current_file_path = None
+                    self._current_project_dir = None
+                    self._current_project_file_path = None
+                    self._auto_save_dirty = False
+                    self._column_mapping = None
+                    self._update_all_views(reset_view=True)
+                    self.lbl_file_info.configure(text="Проект удален")
                 self._scan_saved_projects()
-                self._update_all_views(reset_view=True)
-                self.lbl_file_info.configure(text="Проект удален")
                 messagebox.showinfo("Успешно", f"Проект '{display_name}' удален.")
             except Exception as e:
                 messagebox.showerror("Ошибка", f"Не удалось удалить проект:\n{str(e)}")
@@ -3696,21 +4061,62 @@ class VolumeApp(_AppBase):
         except Exception:
             pass
 
+        # Отменяем все отложенные таймеры
+        had_unsaved = bool(getattr(self, "_auto_save_dirty", False)) or (getattr(self, "_auto_save_timer", None) is not None)
+        for timer_attr in (
+            "_startup_auto_load_timer",
+            "_auto_save_timer",
+            "_pending_single_click_timer",
+            "_labels_update_timer",
+            "_boundary_calc_timer",
+        ):
+            try:
+                tid = getattr(self, timer_attr, None)
+                if tid is not None:
+                    try:
+                        self.after_cancel(tid)
+                    except Exception:
+                        pass
+                    setattr(self, timer_attr, None)
+            except Exception:
+                pass
+
         try:
-            if getattr(self, "_auto_save_timer", None) is not None:
-                try:
-                    self.after_cancel(self._auto_save_timer)
-                except Exception:
-                    pass
-                self._auto_save_timer = None
+            draw_timers = getattr(self, "_pan_draw_timers", None)
+            if isinstance(draw_timers, dict):
+                for key, tid in list(draw_timers.items()):
+                    if tid is not None:
+                        try:
+                            self.after_cancel(tid)
+                        except Exception:
+                            pass
+                draw_timers.clear()
         except Exception:
             pass
 
+        if had_unsaved:
+            self._auto_save_dirty = True
+
+        save_failed = False
         try:
-            if getattr(self, "points", None) and getattr(self, "_current_file_path", None):
-                self.save_project_state(self._current_file_path)
+            cur_path = getattr(self, "_current_file_path", None)
+            if cur_path and (getattr(self, "points", None) or had_unsaved):
+                res_save = self.save_project_state(cur_path)
+                if res_save is False:
+                    save_failed = True
         except Exception:
-            pass
+            save_failed = True
+
+        if save_failed:
+            try:
+                close_anyway = bool(messagebox.askyesno(
+                    "Ошибка сохранения",
+                    "Не удалось сохранить текущий проект перед выходом.\nЗакрыть программу без сохранения?",
+                ))
+            except Exception:
+                close_anyway = False
+            if not close_anyway:
+                return
 
         try:
             self.quit()
@@ -3744,33 +4150,42 @@ class VolumeApp(_AppBase):
             pass
         return False
 
-    def load_file(self, filepath: str, column_mapping: dict = None):
-        self._current_file_path = filepath
-        self._current_project_dir = os.path.dirname(filepath)
-
+    def load_file(self, filepath: str, column_mapping: dict = None) -> bool:
         if filepath.lower().endswith(".dxf"):
-            self._import_dxf_file(filepath)
-            return
+            return bool(self._import_dxf_file(filepath))
 
-        if column_mapping is not None:
-            self._column_mapping = column_mapping
+        target_dir = os.path.dirname(filepath)
+        use_mapping = column_mapping
 
-        # Если маппинг не был передан принудительно, проверяем .volproj
-        if column_mapping is None:
-            proj_path = self._get_project_file_path(filepath)
-            if os.path.exists(proj_path):
-                self.load_project_from_file(proj_path)
-                return
-            self._column_mapping = None
+        # Если маппинг не был передан принудительно, проверяем активный и канонический .volproj
+        if use_mapping is None:
+            target_dir_norm = os.path.normcase(os.path.abspath(target_dir))
+            active_proj = getattr(self, "_current_project_file_path", None)
+            if (
+                active_proj
+                and os.path.normcase(os.path.abspath(os.path.dirname(active_proj))) == target_dir_norm
+                and (os.path.exists(active_proj) or os.path.exists(active_proj + ".bak"))
+            ):
+                return bool(self.load_project_from_file(active_proj))
+            folder_name = os.path.basename(target_dir)
+            file_base = ProjectStorageService.strip_date_from_folder_name(folder_name) or folder_name
+            proj_path = os.path.join(target_dir, f"{file_base}.volproj")
+            if os.path.exists(proj_path) or os.path.exists(proj_path + ".bak"):
+                return bool(self.load_project_from_file(proj_path))
 
-        pts = load_points_from_file(filepath, column_mapping=self._column_mapping)
+        try:
+            pts = load_points_from_file(filepath, column_mapping=use_mapping)
+        except Exception as e:
+            messagebox.showerror("Ошибка чтения", f"Не удалось прочитать файл {os.path.basename(filepath)}:\n{e}")
+            return False
+
         if not pts:
             if not self._file_has_data_lines(filepath):
                 messagebox.showwarning(
                     "Предупреждение",
                     f"Файл {os.path.basename(filepath)} пуст или не содержит данных."
                 )
-                return
+                return False
 
             if column_mapping is None:
                 # Координаты не соответствуют правилу 6/7 — сразу открываем окно переопределения
@@ -3785,16 +4200,69 @@ class VolumeApp(_AppBase):
                     pass
 
                 if dlg.result_mapping is not None:
-                    self._column_mapping = dlg.result_mapping
-                    self.load_file(filepath, column_mapping=self._column_mapping)
-                return
+                    return bool(self.load_file(filepath, column_mapping=dlg.result_mapping))
+                return False
             else:
                 messagebox.showwarning(
                     "Предупреждение",
                     f"В файле {os.path.basename(filepath)} не удалось распознать координаты с выбранными колонками."
                 )
-                return
+                return False
+
+        # Сохраняем прежний проект перед переключением (если есть отложенное/несохранённое автосохранение)
+        has_pending = getattr(self, "_auto_save_timer", None) is not None
+        is_dirty = bool(getattr(self, "_auto_save_dirty", False))
+        if has_pending or is_dirty:
+            if has_pending:
+                try:
+                    self.after_cancel(self._auto_save_timer)
+                except Exception:
+                    pass
+                self._auto_save_timer = None
+            self._auto_save_dirty = True
+            cur_path = getattr(self, "_current_file_path", None)
+            if cur_path:
+                try:
+                    save_ok = self.save_project_state(cur_path)
+                except Exception:
+                    save_ok = False
+                if save_ok is False:
+                    self._auto_save_dirty = True
+                    messagebox.showerror("Ошибка", "Не удалось сохранить текущий проект перед переключением.")
+                    return False
+                self._auto_save_dirty = False
+                if use_mapping is None and hasattr(self, "_get_project_file_path"):
+                    try:
+                        flushed_proj = self._get_project_file_path(cur_path)
+                    except Exception:
+                        flushed_proj = None
+                    if (
+                        flushed_proj
+                        and os.path.normcase(os.path.abspath(os.path.dirname(flushed_proj)))
+                        == os.path.normcase(os.path.abspath(target_dir))
+                        and (os.path.exists(flushed_proj) or os.path.exists(flushed_proj + ".bak"))
+                    ):
+                        return bool(self.load_project_from_file(flushed_proj))
+            else:
+                self._auto_save_dirty = False
+
+        prev_active_proj = getattr(self, "_current_project_file_path", None)
+        prev_file_path = getattr(self, "_current_file_path", None)
+        keep_active_proj = (
+            use_mapping is not None
+            and bool(prev_active_proj)
+            and bool(prev_file_path)
+            and os.path.normcase(os.path.abspath(prev_file_path)) == os.path.normcase(os.path.abspath(filepath))
+            and os.path.normcase(os.path.abspath(os.path.dirname(prev_active_proj))) == os.path.normcase(os.path.abspath(target_dir))
+            and (os.path.exists(prev_active_proj) or os.path.exists(prev_active_proj + ".bak"))
+        )
+
         self._reset_all_caches_for_new_project()
+        self._current_file_path = filepath
+        self._current_project_dir = target_dir
+        if keep_active_proj:
+            self._current_project_file_path = prev_active_proj
+        self._column_mapping = use_mapping
         self.points = pts
         self._is_separate_surfaces = False
         proj_display = os.path.basename(self._current_project_dir) if self._current_project_dir else os.path.basename(filepath)
@@ -3802,7 +4270,17 @@ class VolumeApp(_AppBase):
         self.boundary_indices = []
         self._auto_classify_initial()
         self._update_all_views(reset_view=True)
-        self.save_project_state(filepath)
+        try:
+            save_ok = self.save_project_state(filepath)
+        except Exception:
+            save_ok = False
+        if save_ok is False:
+            self._auto_save_dirty = True
+            messagebox.showerror(
+                "Ошибка сохранения",
+                "Данные загружены в память, но не удалось сохранить файл проекта на диск.\n"
+                "Проверьте права доступа или блокировку файла и повторите сохранение."
+            )
 
         # Автоматический расчёт объёма и переход на схему в плане после загрузки
         if len(self.boundary_indices) >= 3:
@@ -3812,20 +4290,47 @@ class VolumeApp(_AppBase):
                 self._select_tab(self.TAB_2D)
             except Exception:
                 pass
+        return save_ok is not False
 
-    def _import_dxf_file(self, filepath: str):
+    def _import_dxf_file(self, filepath: str) -> bool:
         """Импортирует съёмку и контур из файла чертежа AutoCAD DXF"""
-        self._current_file_path = filepath
-        self._current_project_dir = os.path.dirname(filepath)
+        target_dir = os.path.dirname(filepath)
 
         from ui_dialogs import DxfImportDialog
         dlg = DxfImportDialog(self, filepath)
         self.wait_window(dlg)
 
         if not getattr(dlg, "result_points", None):
-            return
+            return False
+
+        # Сохраняем прежний проект перед переключением (если есть отложенное/несохранённое автосохранение)
+        has_pending = getattr(self, "_auto_save_timer", None) is not None
+        is_dirty = bool(getattr(self, "_auto_save_dirty", False))
+        if has_pending or is_dirty:
+            if has_pending:
+                try:
+                    self.after_cancel(self._auto_save_timer)
+                except Exception:
+                    pass
+                self._auto_save_timer = None
+            self._auto_save_dirty = True
+            cur_path = getattr(self, "_current_file_path", None)
+            if cur_path:
+                try:
+                    save_ok = self.save_project_state(cur_path)
+                except Exception:
+                    save_ok = False
+                if save_ok is False:
+                    self._auto_save_dirty = True
+                    messagebox.showerror("Ошибка", "Не удалось сохранить текущий проект перед импортом DXF.")
+                    return False
+                self._auto_save_dirty = False
+            else:
+                self._auto_save_dirty = False
 
         self._reset_all_caches_for_new_project()
+        self._current_file_path = filepath
+        self._current_project_dir = target_dir
         pts = list(dlg.result_points)
         self.boundary_indices = []
 
@@ -3861,7 +4366,17 @@ class VolumeApp(_AppBase):
             self._auto_classify_initial()
 
         self._update_all_views(reset_view=True)
-        self.save_project_state(filepath)
+        try:
+            save_ok = self.save_project_state(filepath)
+        except Exception:
+            save_ok = False
+        if save_ok is False:
+            self._auto_save_dirty = True
+            messagebox.showerror(
+                "Ошибка сохранения",
+                "Данные импортированы в память, но не удалось сохранить файл проекта на диск.\n"
+                "Проверьте права доступа или блокировку файла и повторите сохранение."
+            )
 
         if len(self.boundary_indices) >= 3:
             self.after(200, self._auto_calc_and_show_plan)
@@ -3870,6 +4385,7 @@ class VolumeApp(_AppBase):
                 self._select_tab(self.TAB_2D)
             except Exception:
                 pass
+        return save_ok is not False
 
     def _open_remap_dialog(self):
         """Открывает диалог ручного переопределения колонок координат"""
@@ -3890,9 +4406,9 @@ class VolumeApp(_AppBase):
             pass
 
         if dlg.result_mapping is not None:
-            self._column_mapping = dlg.result_mapping
-            self.load_file(self._current_file_path, column_mapping=self._column_mapping)
-            messagebox.showinfo("Успешно", "Координаты успешно переопределены и пересчитаны!")
+            ok = self.load_file(self._current_file_path, column_mapping=dlg.result_mapping)
+            if ok:
+                messagebox.showinfo("Успешно", "Координаты успешно переопределены и пересчитаны!")
 
     # ==================== ЛОГИКА КОНТУРА И ПОВЕРХНОСТЕЙ ====================
 
@@ -3915,10 +4431,75 @@ class VolumeApp(_AppBase):
             pass
         elif self._detect_two_surfaces_heuristic():
             self._is_separate_surfaces = True
-            h_vals = [p.h for p in self.points]
-            split_candidate = (min(h_vals) + max(h_vals)) / 2.0
-            for p in self.points:
-                p.surface_type = "top" if p.h > split_candidate else "bottom"
+            # Сначала пытаемся классифицировать по локальным вертикальным парам (корректно для наклонных плит/скатов).
+            classified_by_pairs = False
+            try:
+                coords = np.array([[p.x, p.y, p.h] for p in self.points], dtype=float)
+                span = max(float(np.ptp(coords[:, 0])), float(np.ptp(coords[:, 1])))
+                if span >= 1e-4:
+                    from scipy.spatial import cKDTree
+                    r_tol = min(0.35, max(0.06, span * 0.05))
+                    tree = cKDTree(coords[:, :2])
+                    pairs = tree.query_pairs(r=r_tol)
+                    vert_pairs = [(i, j) for i, j in pairs if abs(coords[i, 2] - coords[j, 2]) >= 0.04]
+                    if len(vert_pairs) >= 3 and (len(vert_pairs) * 2 >= len(self.points) * 0.25):
+                        votes = np.zeros(len(self.points), dtype=int)
+                        for i, j in vert_pairs:
+                            if coords[i, 2] > coords[j, 2]:
+                                votes[i] += 1
+                                votes[j] -= 1
+                            elif coords[j, 2] > coords[i, 2]:
+                                votes[j] += 1
+                                votes[i] -= 1
+                        labels = [None] * len(self.points)
+                        for idx in range(len(self.points)):
+                            if votes[idx] > 0:
+                                labels[idx] = "top"
+                            elif votes[idx] < 0:
+                                labels[idx] = "bottom"
+                        top_idx = [i for i, lbl in enumerate(labels) if lbl == "top"]
+                        bot_idx = [i for i, lbl in enumerate(labels) if lbl == "bottom"]
+                        if len(top_idx) >= 3 and len(bot_idx) >= 3:
+                            # Для непарных точек сравниваем локально подобранные плоскости (верх/низ),
+                            # а не абсолютную отметку ближайшей точки (корректно для наклонных поверхностей).
+                            if any(lbl is None for lbl in labels):
+                                x0, y0 = float(np.mean(coords[:, 0])), float(np.mean(coords[:, 1]))
+                                def _fit_plane(idxs):
+                                    pts_sub = coords[idxs]
+                                    A = np.column_stack((pts_sub[:, 0] - x0, pts_sub[:, 1] - y0, np.ones(len(idxs))))
+                                    if np.linalg.matrix_rank(A[:, :2], tol=1e-9) < 2:
+                                        return None
+                                    coef, _, _, _ = np.linalg.lstsq(A, pts_sub[:, 2], rcond=None)
+                                    return coef if np.all(np.isfinite(coef)) else None
+
+                                plane_top = _fit_plane(top_idx)
+                                plane_bot = _fit_plane(bot_idx)
+                                labeled_idx = top_idx + bot_idx
+                                labeled_tree = cKDTree(coords[labeled_idx, :2])
+                                for idx in range(len(self.points)):
+                                    if labels[idx] is None:
+                                        dx = coords[idx, 0] - x0
+                                        dy = coords[idx, 1] - y0
+                                        z_val = coords[idx, 2]
+                                        if plane_top is not None and plane_bot is not None:
+                                            zt = plane_top[0] * dx + plane_top[1] * dy + plane_top[2]
+                                            zb = plane_bot[0] * dx + plane_bot[1] * dy + plane_bot[2]
+                                            labels[idx] = "top" if abs(z_val - zt) <= abs(z_val - zb) else "bottom"
+                                        else:
+                                            _, nn = labeled_tree.query(coords[idx, :2])
+                                            ref_idx = labeled_idx[int(nn)]
+                                            labels[idx] = "top" if z_val > coords[ref_idx, 2] else "bottom" if z_val < coords[ref_idx, 2] else labels[ref_idx]
+                            for p, lbl in zip(self.points, labels):
+                                p.surface_type = lbl
+                            classified_by_pairs = True
+            except Exception:
+                classified_by_pairs = False
+
+            if not classified_by_pairs:
+                h_vals = [p.h for p in self.points]
+                split_candidate = (min(h_vals) + max(h_vals)) / 2.0
+                for p in self.points:
+                    p.surface_type = "top" if p.h > split_candidate else "bottom"
         else:
             self._is_separate_surfaces = False
 
@@ -3978,6 +4559,9 @@ class VolumeApp(_AppBase):
         mode = self.current_mode.get() if hasattr(self.current_mode, "get") else self.current_mode
         if mode == "auto_hull":
             self._auto_classify_initial(force_hull=True)
+            undo = self.__dict__.get("_undo_stack")
+            if undo is not None:
+                undo.clear()
         self._update_all_views()
 
     def _reset_boundary(self):
@@ -3985,7 +4569,10 @@ class VolumeApp(_AppBase):
         self.calc_results = None
         self._undo_stack.clear()
         self._tin_excluded.clear()
+        self._tin_excluded_by_surface = {}
         self._tin_custom_simplices = None
+        self._tin_custom_surface = None
+        self._tin_selected_idx = None
         self._invalidate_boundary_cache()
         self._update_all_views()
         self._schedule_auto_save()
@@ -3994,6 +4581,9 @@ class VolumeApp(_AppBase):
         if not self.points:
             return
         self._invalidate_boundary_cache()
+        undo = self.__dict__.get("_undo_stack")
+        if undo is not None:
+            undo.clear()
         if self._detect_two_surfaces_heuristic() or getattr(self, "_is_separate_surfaces", False):
             self._is_separate_surfaces = True
             h_vals = [p.h for p in self.points]
@@ -4012,6 +4602,7 @@ class VolumeApp(_AppBase):
                 else:
                     p.surface_type = self._get_point_surface(p, work_type=work_type)
         self._tin_excluded.clear()
+        self._tin_excluded_by_surface = {}
         self._tin_custom_simplices = None
         self._update_all_views()
         self._schedule_auto_save()
@@ -4034,13 +4625,18 @@ class VolumeApp(_AppBase):
 
             if surf_val == "boundary":
                 self.boundary_indices.append(new_idx)
+                undo = self.__dict__.get("_undo_stack")
+                if undo is not None:
+                    undo.clear()
 
+            self._invalidate_points_spatial_index()
             self._invalidate_boundary_cache()
             self._tin_excluded.clear()
+            self._tin_excluded_by_surface = {}
             self._tin_custom_simplices = None
             self._update_all_views()
             self._schedule_auto_save()
-            if len(self.boundary_indices) >= 3:
+            if len(self.boundary_indices) >= 3 or self._is_two_surfaces():
                 self._suppress_tab_switch = True
                 self._schedule_boundary_calc(400)
             messagebox.showinfo("Успешно", f"Точка ID '{id_val}' успешно добавлена!")
@@ -4063,6 +4659,11 @@ class VolumeApp(_AppBase):
         dlg = PointEditDialog(self, title=f"✏️ Редактирование точки #{idx+1} (ID: {pt.id})", point=pt)
         if dlg.result:
             id_val, x_val, y_val, h_val, surf_val = dlg.result
+            old_type = pt.surface_type
+            old_boundary = list(self.boundary_indices)
+            was_in_bound = (idx in self.boundary_indices)
+            removed_pos = self.boundary_indices.index(idx) if was_in_bound else None
+
             pt.id = id_val
             pt.x = x_val
             pt.y = y_val
@@ -4074,10 +4675,16 @@ class VolumeApp(_AppBase):
             elif surf_val != "boundary" and idx in self.boundary_indices:
                 self.boundary_indices.remove(idx)
 
+            if old_type != surf_val or self.boundary_indices != old_boundary:
+                undo = self.__dict__.get("_undo_stack")
+                if undo is not None:
+                    undo.append(("assign", idx, old_type, was_in_bound, removed_pos, old_boundary))
+
+            self._invalidate_points_spatial_index()
             self._invalidate_boundary_cache()
             self._update_all_views()
             self._schedule_auto_save()
-            if len(self.boundary_indices) >= 3:
+            if len(self.boundary_indices) >= 3 or self._is_two_surfaces():
                 self._suppress_tab_switch = True
                 self._schedule_boundary_calc(400)
 
@@ -4097,25 +4704,24 @@ class VolumeApp(_AppBase):
 
         pt = self.points[idx]
         if messagebox.askyesno("Подтверждение", f"Удалить точку #{idx+1} (ID: {pt.id}, H: {pt.h:.3f})?"):
+            prev_boundary = list(self.boundary_indices)
             del self.points[idx]
 
             # Корректировка индексов контура
-            new_bounds = []
-            for b in self.boundary_indices:
-                if b == idx:
-                    continue
-                elif b > idx:
-                    new_bounds.append(b - 1)
-                else:
-                    new_bounds.append(b)
-            self.boundary_indices = new_bounds
+            self.boundary_indices = [b - 1 if b > idx else b for b in self.boundary_indices if b != idx]
+            self._remap_after_point_deletions([idx], prev_boundary=prev_boundary)
+            self._update_selection_bar()
+            self._invalidate_points_spatial_index()
             self._invalidate_boundary_cache()
             self._tin_excluded.clear()
+            self._tin_excluded_by_surface = {}
             self._tin_custom_simplices = None
+            self._tin_dirty = True
+            self._table_dirty = True
 
             self._update_all_views()
             self._schedule_auto_save()
-            if len(self.boundary_indices) >= 3:
+            if len(self.boundary_indices) >= 3 or self._is_two_surfaces():
                 self._suppress_tab_switch = True
                 self._schedule_boundary_calc(400)
 
@@ -4132,6 +4738,11 @@ class VolumeApp(_AppBase):
             return
 
         pt = self.points[idx]
+        old_type = pt.surface_type
+        old_boundary = list(self.boundary_indices)
+        was_in_bound = (idx in self.boundary_indices)
+        removed_pos = self.boundary_indices.index(idx) if was_in_bound else None
+
         types = ["auto", "top", "bottom", "boundary"]
         cur_idx = types.index(pt.surface_type) if pt.surface_type in types else 0
         pt.surface_type = types[(cur_idx + 1) % len(types)]
@@ -4141,10 +4752,14 @@ class VolumeApp(_AppBase):
         elif pt.surface_type != "boundary" and idx in self.boundary_indices:
             self.boundary_indices.remove(idx)
 
+        undo = self.__dict__.get("_undo_stack")
+        if undo is not None and (old_type != pt.surface_type or self.boundary_indices != old_boundary):
+            undo.append(("assign", idx, old_type, was_in_bound, removed_pos, old_boundary))
+
         self._invalidate_boundary_cache()
         self._update_all_views()
         self._schedule_auto_save()
-        if len(self.boundary_indices) >= 3:
+        if len(self.boundary_indices) >= 3 or self._is_two_surfaces():
             self._suppress_tab_switch = True
             self._schedule_boundary_calc(400)
 
@@ -4315,13 +4930,14 @@ class VolumeApp(_AppBase):
             insert_pos = best_k + 1
 
         old_type = self.points[min_idx].surface_type
+        old_boundary = list(self.boundary_indices)
         self.points[min_idx].surface_type = "boundary"
         if N < 2:
             self.boundary_indices.append(min_idx)
         else:
             self.boundary_indices.insert(insert_pos, min_idx)
 
-        self._undo_stack.append(("boundary_insert", insert_pos, min_idx, old_type))
+        self._undo_stack.append(("boundary_insert", insert_pos, min_idx, old_type, old_boundary))
         self._invalidate_boundary_cache()
         self._update_2d_contour_only()
         self._redraw_2d()
@@ -4407,6 +5023,15 @@ class VolumeApp(_AppBase):
             is_shift = self._is_shift_down(event)
 
             if is_box_mode or is_shift:
+                import math as _math
+                if (
+                    event.xdata is None or event.ydata is None
+                    or not _math.isfinite(event.xdata) or not _math.isfinite(event.ydata)
+                ):
+                    self._box_select_start = None
+                    self._box_select_moved = False
+                    self._pan_start = None
+                    return
                 self._box_select_start = (
                     event.xdata, event.ydata,
                     event.x, event.y
@@ -4480,14 +5105,29 @@ class VolumeApp(_AppBase):
 
     def _handle_box_select_motion(self, event):
         """Интерактивное отображение рамки выделения при зажатой ЛКМ с аппаратным blitting"""
+        import math as _math
         if event.x is None or event.y is None or self._box_select_start is None:
             return
         start_y, start_x, px_x, px_y = self._box_select_start
+        if (
+            start_y is None or start_x is None
+            or not _math.isfinite(start_y) or not _math.isfinite(start_x)
+        ):
+            self._box_select_start = None
+            self._box_select_moved = False
+            if self.__dict__.get("_box_select_rect_artist", None) is not None:
+                self._box_select_rect_artist.set_visible(False)
+            self._blit_bg = None
+            return
         dist_px = np.hypot(event.x - px_x, event.y - px_y)
         if dist_px > 4:
             self._box_select_moved = True
 
-        if not self._box_select_moved or event.xdata is None or event.ydata is None:
+        if (
+            not self._box_select_moved
+            or event.xdata is None or event.ydata is None
+            or not _math.isfinite(event.xdata) or not _math.isfinite(event.ydata)
+        ):
             return
 
         cur_y = event.xdata
@@ -4516,12 +5156,16 @@ class VolumeApp(_AppBase):
 
     def _handle_box_select_release(self, event):
         """Завершение выделения прямоугольной рамкой на 2D холсте"""
-        start_y, start_x, px_x, px_y = self._box_select_start
-        was_moved = getattr(self, "_box_select_moved", False)
+        import math as _math
+        box_start = self.__dict__.get("_box_select_start", None)
+        if box_start is None:
+            return
+        start_y, start_x, px_x, px_y = box_start
+        was_moved = self.__dict__.get("_box_select_moved", False)
         self._box_select_start = None
         self._box_select_moved = False
 
-        if getattr(self, "_box_select_rect_artist", None) is not None:
+        if self.__dict__.get("_box_select_rect_artist", None) is not None:
             self._box_select_rect_artist.set_visible(False)
         self._blit_bg = None
 
@@ -4529,7 +5173,17 @@ class VolumeApp(_AppBase):
         cur_x = event.ydata
         is_ctrl = self._is_ctrl_down(event)
 
-        if was_moved and cur_y is not None and cur_x is not None:
+        if (
+            start_y is None or start_x is None
+            or not _math.isfinite(start_y) or not _math.isfinite(start_x)
+            or cur_y is None or cur_x is None
+            or not _math.isfinite(cur_y) or not _math.isfinite(cur_x)
+        ):
+            self._update_2d_selection_only()
+            self._update_selection_bar()
+            return
+
+        if was_moved:
             y_min = min(start_y, cur_y)
             y_max = max(start_y, cur_y)
             x_min = min(start_x, cur_x)
@@ -4684,14 +5338,28 @@ class VolumeApp(_AppBase):
 
             if moved:
                 # Если курсор отпущен над свободной точкой
-                if target_idx is not None and 0 <= target_idx < len(self.points) and target_idx not in self.boundary_indices:
+                if (
+                    target_idx is not None
+                    and pos is not None and 0 <= pos < len(self.boundary_indices)
+                    and 0 <= target_idx < len(self.points)
+                    and target_idx not in self.boundary_indices
+                ):
+                    candidate_boundary = list(self.boundary_indices)
+                    candidate_boundary[pos] = target_idx
+                    poly_err = self._validate_boundary_candidate(candidate_boundary)
+                    if poly_err is not None:
+                        messagebox.showwarning("Контур сшивания", f"Перетаскивание отменено: {poly_err}.")
+                        self._update_2d_contour_only()
+                        self._rclick_point_idx = None
+                        return
                     old_idx = source_idx
+                    old_boundary = list(self.boundary_indices)
                     old_type_target = self.points[target_idx].surface_type
                     old_type_old = self.points[old_idx].surface_type
                     self.boundary_indices[pos] = target_idx
                     self.points[target_idx].surface_type = "boundary"
                     self.points[old_idx].surface_type = "auto"
-                    self._undo_stack.append(("boundary_replace", pos, old_idx, target_idx, old_type_target, old_type_old))
+                    self._undo_stack.append(("boundary_replace", pos, old_idx, target_idx, old_type_target, old_type_old, old_boundary))
                     self._invalidate_boundary_cache()
                     self._redraw_2d()
                     self._table_dirty = True
@@ -4796,12 +5464,20 @@ class VolumeApp(_AppBase):
                 new_idx = len(self.points) - 1
                 if surf_val == "boundary":
                     self.boundary_indices.append(new_idx)
+                    undo = self.__dict__.get("_undo_stack")
+                    if undo is not None:
+                        undo.clear()
+                self._invalidate_points_spatial_index()
+                self._invalidate_boundary_cache()
                 self._tin_excluded.clear()   # триангуляция изменилась
+                self._tin_excluded_by_surface = {}
                 self._tin_custom_simplices = None
+                self._tin_dirty = True
+                self._table_dirty = True
                 self._update_all_views()
                 self._schedule_auto_save()
-                # Автопересчёт если контур готов
-                if len(self.boundary_indices) >= 3:
+                # Автопересчёт если контур готов или активен режим двух поверхностей
+                if len(self.boundary_indices) >= 3 or self._is_two_surfaces():
                     self._suppress_tab_switch = True
                     self._schedule_boundary_calc(400)
             return
@@ -4832,14 +5508,17 @@ class VolumeApp(_AppBase):
         elif mode in ("select_boundary", "auto_hull"):
             if min_idx not in self.boundary_indices:
                 old_type = self.points[min_idx].surface_type
+                old_boundary = list(self.boundary_indices)
                 self.points[min_idx].surface_type = "boundary"
                 self.boundary_indices.append(min_idx)
-                self._undo_stack.append(("boundary_add", min_idx, old_type))
+                self._undo_stack.append(("boundary_add", min_idx, old_type, old_boundary))
             else:
                 old_type = self.points[min_idx].surface_type
+                old_boundary = list(self.boundary_indices)
+                removed_pos = self.boundary_indices.index(min_idx)
                 self.boundary_indices.remove(min_idx)
                 self.points[min_idx].surface_type = "auto"
-                self._undo_stack.append(("boundary_remove", min_idx, old_type))
+                self._undo_stack.append(("boundary_remove", min_idx, old_type, removed_pos, old_boundary))
             self._invalidate_boundary_cache()
             self._redraw_2d()
             self._table_dirty = True
@@ -4865,7 +5544,10 @@ class VolumeApp(_AppBase):
         if action[0] == "boundary_add":
             idx = action[1]
             old_type = action[2] if len(action) > 2 else "auto"
-            if idx in self.boundary_indices:
+            old_boundary = action[3] if len(action) > 3 else None
+            if old_boundary is not None:
+                self.boundary_indices = [b for b in old_boundary if 0 <= b < len(self.points)]
+            elif idx in self.boundary_indices:
                 self.boundary_indices.remove(idx)
             if 0 <= idx < len(self.points):
                 self.points[idx].surface_type = old_type
@@ -4873,15 +5555,25 @@ class VolumeApp(_AppBase):
         elif action[0] == "boundary_remove":
             idx = action[1]
             old_type = action[2] if len(action) > 2 else "boundary"
-            if idx not in self.boundary_indices:
-                self.boundary_indices.append(idx)
+            pos = action[3] if len(action) > 3 else None
+            old_boundary = action[4] if len(action) > 4 else None
             if 0 <= idx < len(self.points):
+                if old_boundary is not None:
+                    self.boundary_indices = [b for b in old_boundary if 0 <= b < len(self.points)]
+                elif idx not in self.boundary_indices:
+                    if pos is None:
+                        self.boundary_indices.append(idx)
+                    else:
+                        self.boundary_indices.insert(max(0, min(int(pos), len(self.boundary_indices))), idx)
                 self.points[idx].surface_type = old_type
             self._invalidate_boundary_cache()
         elif action[0] == "boundary_insert":
             pos, idx = action[1], action[2]
             old_type = action[3] if len(action) > 3 else "auto"
-            if 0 <= pos < len(self.boundary_indices) and self.boundary_indices[pos] == idx:
+            old_boundary = action[4] if len(action) > 4 else None
+            if old_boundary is not None:
+                self.boundary_indices = [b for b in old_boundary if 0 <= b < len(self.points)]
+            elif 0 <= pos < len(self.boundary_indices) and self.boundary_indices[pos] == idx:
                 self.boundary_indices.pop(pos)
             elif idx in self.boundary_indices:
                 self.boundary_indices.remove(idx)
@@ -4892,17 +5584,23 @@ class VolumeApp(_AppBase):
             pos, old_idx, new_idx = action[1], action[2], action[3]
             old_type_new = action[4] if len(action) > 4 else "auto"
             old_type_old = action[5] if len(action) > 5 else "boundary"
-            if 0 <= pos < len(self.boundary_indices) and self.boundary_indices[pos] == new_idx:
+            old_boundary = action[6] if len(action) > 6 else None
+            if old_boundary is not None:
+                self.boundary_indices = [b for b in old_boundary if 0 <= b < len(self.points)]
+            elif (
+                old_idx is not None and new_idx is not None
+                and 0 <= pos < len(self.boundary_indices) and self.boundary_indices[pos] == new_idx
+            ):
                 self.boundary_indices[pos] = old_idx
-            if 0 <= new_idx < len(self.points):
+            if new_idx is not None and 0 <= new_idx < len(self.points):
                 self.points[new_idx].surface_type = old_type_new
-            if 0 <= old_idx < len(self.points):
+            if old_idx is not None and 0 <= old_idx < len(self.points):
                 self.points[old_idx].surface_type = old_type_old
             self._invalidate_boundary_cache()
         elif action[0] == "boundary_set":
             old_boundary = action[1]
             old_surfaces = action[2]
-            self.boundary_indices = list(old_boundary)
+            self.boundary_indices = [b for b in old_boundary if 0 <= b < len(self.points)]
             for i, st in enumerate(old_surfaces):
                 if 0 <= i < len(self.points):
                     self.points[i].surface_type = st
@@ -4911,35 +5609,51 @@ class VolumeApp(_AppBase):
             idx = action[1]
             old_type = action[2]
             was_bound = action[3] if len(action) > 3 else (old_type == "boundary")
+            pos = action[4] if len(action) > 4 else None
+            old_boundary = action[5] if len(action) > 5 else None
             if 0 <= idx < len(self.points):
                 self.points[idx].surface_type = old_type
-                if was_bound and idx not in self.boundary_indices:
-                    self.boundary_indices.append(idx)
+                if old_boundary is not None:
+                    self.boundary_indices = [b for b in old_boundary if 0 <= b < len(self.points)]
+                elif was_bound and idx not in self.boundary_indices:
+                    if pos is None:
+                        self.boundary_indices.append(idx)
+                    else:
+                        self.boundary_indices.insert(max(0, min(int(pos), len(self.boundary_indices))), idx)
             self._invalidate_boundary_cache()
             self._table_dirty = True
             self._tin_dirty = True
             self._2d_dirty = False
             self._update_all_views()
             self._schedule_auto_save()
-            if len(self.boundary_indices) >= 3:
+            is_two = bool(self._is_two_surfaces()) if (callable(self.__dict__.get("_is_two_surfaces")) or callable(getattr(type(self), "_is_two_surfaces", None))) else False
+            if len(self.boundary_indices) >= 3 or is_two:
                 self._suppress_tab_switch = True
                 self._schedule_boundary_calc(400)
         elif action[0] == "batch_assign":
-            # ("batch_assign", [(idx, old_type, was_bound), ...])
-            for item in action[1]:
+            # ("batch_assign", [(idx, old_type, was_bound[, pos]), ...][, old_boundary])
+            old_boundary = action[2] if len(action) > 2 else None
+            if old_boundary is not None:
+                self.boundary_indices = [b for b in old_boundary if 0 <= b < len(self.points)]
+            for item in reversed(action[1]):
                 idx, old_type = item[0], item[1]
                 was_bound = item[2] if len(item) > 2 else (old_type == "boundary")
+                pos = item[3] if len(item) > 3 else None
                 if 0 <= idx < len(self.points):
                     self.points[idx].surface_type = old_type
-                    if was_bound and idx not in self.boundary_indices:
-                        self.boundary_indices.append(idx)
+                    if old_boundary is None and was_bound and idx not in self.boundary_indices:
+                        if pos is None:
+                            self.boundary_indices.append(idx)
+                        else:
+                            self.boundary_indices.insert(max(0, min(int(pos), len(self.boundary_indices))), idx)
             self._invalidate_boundary_cache()
             self._table_dirty = True
             self._tin_dirty = True
             self._2d_dirty = False
             self._update_all_views()
             self._schedule_auto_save()
-            if len(self.boundary_indices) >= 3:
+            is_two = bool(self._is_two_surfaces()) if (callable(self.__dict__.get("_is_two_surfaces")) or callable(getattr(type(self), "_is_two_surfaces", None))) else False
+            if len(self.boundary_indices) >= 3 or is_two:
                 self._suppress_tab_switch = True
                 self._schedule_boundary_calc(400)
         elif action[0] == "tin_flip":
@@ -4950,18 +5664,29 @@ class VolumeApp(_AppBase):
                 simplices_list[t2] = list(old_t2)
                 self._tin_simplices = np.array(simplices_list)
                 self._tin_custom_simplices = [tuple(s) for s in simplices_list]
+                if callable(getattr(type(self), "_invalidate_calc_results", None)):
+                    self._invalidate_calc_results()
+                else:
+                    self.calc_results = None
         elif action[0] == "auto_flip_group":
             # Откат группы авто-флипов в обратном порядке
             flip_list = action[1]
             if self._tin_simplices is not None:
                 simplices_list = [list(s) for s in self._tin_simplices]
+                applied_any = False
                 for flip in reversed(flip_list):
                     _, t1, t2, old_t1, old_t2, _, _ = flip
                     if t1 < len(simplices_list) and t2 < len(simplices_list):
                         simplices_list[t1] = list(old_t1)
                         simplices_list[t2] = list(old_t2)
-                self._tin_simplices = np.array(simplices_list)
-                self._tin_custom_simplices = [tuple(s) for s in simplices_list]
+                        applied_any = True
+                if applied_any:
+                    self._tin_simplices = np.array(simplices_list)
+                    self._tin_custom_simplices = [tuple(s) for s in simplices_list]
+                    if callable(getattr(type(self), "_invalidate_calc_results", None)):
+                        self._invalidate_calc_results()
+                    else:
+                        self.calc_results = None
             self.lbl_tin_stats.configure(text="↩ Авто-оптимизация отменена")
 
         tv = self.__dict__.get("tabview", None)
@@ -4982,8 +5707,18 @@ class VolumeApp(_AppBase):
             self._tin_dirty = True
 
         self._schedule_auto_save()
-        # Пересчёт объёма после отмены изменений контура или поверхностей
-        if action[0] in ("boundary_add", "boundary_remove", "boundary_insert", "boundary_replace", "boundary_set", "assign", "batch_assign") and len(self.boundary_indices) >= 3:
+        # Пересчёт объёма после отмены изменений контура, поверхностей или топологии TIN
+        sched_fn = self.__dict__.get("_schedule_boundary_calc") or getattr(type(self), "_schedule_boundary_calc", None)
+        is_two = bool(self._is_two_surfaces()) if (callable(self.__dict__.get("_is_two_surfaces")) or callable(getattr(type(self), "_is_two_surfaces", None))) else False
+        if (
+            callable(sched_fn)
+            and action[0] in (
+                "boundary_add", "boundary_remove", "boundary_insert",
+                "boundary_replace", "boundary_set", "assign", "batch_assign",
+                "tin_flip", "auto_flip_group",
+            )
+            and (len(self.boundary_indices) >= 3 or is_two)
+        ):
             self._suppress_tab_switch = True
             self._schedule_boundary_calc(400)
 
@@ -5063,6 +5798,7 @@ class VolumeApp(_AppBase):
             self.points[idx].surface_type = "boundary"
 
         self._tin_excluded.clear()
+        self._tin_excluded_by_surface = {}
         self._tin_custom_simplices = None
         self._tin_dirty = True
         self._invalidate_boundary_cache()
@@ -5093,6 +5829,7 @@ class VolumeApp(_AppBase):
         else:
             return
 
+        old_boundary = list(self.boundary_indices)
         for idx in indices:
             if 0 <= idx < len(self.points):
                 old_type = self.points[idx].surface_type
@@ -5102,25 +5839,28 @@ class VolumeApp(_AppBase):
 
                 if old_type != actual_target:
                     was_in_bound = (idx in self.boundary_indices)
-                    undo_items.append((idx, old_type, was_in_bound))
+                    removed_pos = self.boundary_indices.index(idx) if was_in_bound else None
+                    undo_items.append((idx, old_type, was_in_bound, removed_pos))
                     self.points[idx].surface_type = actual_target
-                    if idx in self.boundary_indices:
+                    if was_in_bound:
                         self.boundary_indices.remove(idx)
 
         if undo_items:
-            self._undo_stack.append(("batch_assign", undo_items))
+            self._undo_stack.append(("batch_assign", undo_items, old_boundary))
 
         self._selected_points.clear()
         self._update_selection_bar()
         self._invalidate_boundary_cache()
         self._tin_excluded.clear()
+        self._tin_excluded_by_surface = {}
         self._tin_custom_simplices = None
         self._tin_dirty = True
         self._table_dirty = True
         self._2d_dirty = False
         self._update_all_views()
         self._schedule_auto_save()
-        if len(self.boundary_indices) >= 3:
+        is_two = bool(self._is_two_surfaces()) if (callable(self.__dict__.get("_is_two_surfaces")) or callable(getattr(type(self), "_is_two_surfaces", None))) else False
+        if len(self.boundary_indices) >= 3 or is_two:
             self._suppress_tab_switch = True
             self._schedule_boundary_calc(400)
 
@@ -5145,34 +5885,169 @@ class VolumeApp(_AppBase):
         if not messagebox.askyesno("Подтверждение удаления", msg):
             return
 
+        prev_boundary = list(self.boundary_indices)
+        deleted_indices = []
         for idx in indices:
             if 0 <= idx < len(self.points):
                 del self.points[idx]
+                deleted_indices.append(idx)
                 # Корректировка индексов контура
-                new_bounds = []
-                for b in self.boundary_indices:
-                    if b == idx:
-                        continue
-                    elif b > idx:
-                        new_bounds.append(b - 1)
-                    else:
-                        new_bounds.append(b)
-                self.boundary_indices = new_bounds
+                self.boundary_indices = [b - 1 if b > idx else b for b in self.boundary_indices if b != idx]
 
-        self._selected_points.clear()
+        self._remap_after_point_deletions(deleted_indices, prev_boundary=prev_boundary)
         self._update_selection_bar()
         self._invalidate_points_spatial_index()
         self._invalidate_boundary_cache()
         self._tin_excluded.clear()
+        self._tin_excluded_by_surface = {}
         self._tin_custom_simplices = None
         self._tin_dirty = True
         self._table_dirty = True
         self._2d_dirty = False
         self._update_all_views()
         self._schedule_auto_save()
-        if len(self.boundary_indices) >= 3:
+        if len(self.boundary_indices) >= 3 or self._is_two_surfaces():
             self._suppress_tab_switch = True
             self._schedule_boundary_calc(400)
+
+    def _remap_after_point_deletions(self, deleted_indices, prev_boundary=None):
+        """Перенумеровывает выделение и историю Undo после удаления точек."""
+        deleted_set = {int(i) for i in deleted_indices}
+        if not deleted_set:
+            return
+        sorted_deleted = sorted(deleted_set)
+        def _ri(i):
+            if i is None:
+                return None
+            return None if i in deleted_set else i - sum(1 for d in sorted_deleted if d < i)
+        def _rp(pos):
+            if pos is None:
+                return None
+            p = int(pos)
+            if prev_boundary is None:
+                return max(0, p)
+            return max(0, p - sum(1 for bp, b in enumerate(prev_boundary) if bp < p and b in deleted_set))
+        def _rb(old_b):
+            return [nb for b in old_b if (nb := _ri(b)) is not None]
+        sel = self.__dict__.get("_selected_points")
+        if sel is not None:
+            self._selected_points = {ni for s in sel if (ni := _ri(s)) is not None}
+        undo = self.__dict__.get("_undo_stack")
+        if not undo:
+            return
+        new_undo = []
+        for a in undo:
+            k = a[0]
+            if k == "boundary_add":
+                ni = _ri(a[1])
+                if ni is not None:
+                    ot = a[2] if len(a) > 2 else "auto"
+                    new_undo.append((k, ni, ot, _rb(a[3])) if len(a) > 3 else (k, ni, ot))
+            elif k == "boundary_remove":
+                ni = _ri(a[1])
+                if ni is not None:
+                    ot = a[2] if len(a) > 2 else "boundary"
+                    if len(a) > 4:
+                        new_undo.append((k, ni, ot, _rp(a[3]), _rb(a[4])))
+                    elif len(a) > 3:
+                        new_undo.append((k, ni, ot, _rp(a[3])))
+                    else:
+                        new_undo.append((k, ni, ot))
+            elif k == "boundary_insert":
+                ni = _ri(a[2])
+                if ni is not None:
+                    ot = a[3] if len(a) > 3 else "auto"
+                    if len(a) > 4:
+                        new_undo.append((k, _rp(a[1]), ni, ot, _rb(a[4])))
+                    else:
+                        new_undo.append((k, _rp(a[1]), ni, ot))
+            elif k == "boundary_replace":
+                o, n = _ri(a[2]), _ri(a[3])
+                if o is not None or n is not None:
+                    if len(a) > 6:
+                        new_undo.append((k, _rp(a[1]), o, n, a[4], a[5], _rb(a[6])))
+                    else:
+                        new_undo.append((k, _rp(a[1]), o, n) + tuple(a[4:]))
+            elif k == "boundary_set":
+                rb = _rb(a[1])
+                rs = [st for i, st in enumerate(a[2]) if i not in deleted_set]
+                new_undo.append((k, rb, rs))
+            elif k == "assign":
+                ni = _ri(a[1])
+                if ni is not None:
+                    ot = a[2]
+                    wb = a[3] if len(a) > 3 else (ot == "boundary")
+                    if len(a) > 5:
+                        new_undo.append((k, ni, ot, wb, _rp(a[4]), _rb(a[5])))
+                    elif len(a) > 4:
+                        new_undo.append((k, ni, ot, wb, _rp(a[4])))
+                    else:
+                        new_undo.append((k, ni, ot, wb))
+            elif k == "batch_assign":
+                items = []
+                for it in a[1]:
+                    ni = _ri(it[0])
+                    if ni is None:
+                        continue
+                    ot = it[1]
+                    wb = it[2] if len(it) > 2 else (ot == "boundary")
+                    items.append((ni, ot, wb, _rp(it[3])) if len(it) > 3 else (ni, ot, wb))
+                if items:
+                    new_undo.append((k, items, _rb(a[2])) if len(a) > 2 else (k, items))
+            elif k in ("tin_flip", "auto_flip_group"):
+                continue
+            else:
+                new_undo.append(a)
+        self._undo_stack = new_undo
+
+    def _validate_boundary_candidate(self, boundary_indices):
+        """Проверяет кандидатный контур на простоту (отсутствие самопересечений и вырождения)."""
+        if len(boundary_indices) < 3:
+            return None
+        pts = []
+        for bi in boundary_indices:
+            if not (0 <= bi < len(self.points)):
+                return "Индекс вершины контура вне диапазона точек"
+            p = self.points[bi]
+            pts.append([float(p.y), float(p.x)])
+        try:
+            from volume_engine import validate_simple_polygon_2d
+            return validate_simple_polygon_2d(pts)
+        except ImportError:
+            pass
+        import math as _math
+        if any(not (_math.isfinite(py) and _math.isfinite(px)) for py, px in pts):
+            return "Координаты контура содержат неконечные значения (NaN/Inf)"
+        oy, ox = pts[0]
+        rel = [(py - oy, px - ox) for py, px in pts]
+        scale = max(1.0, max(max(abs(py), abs(px)) for py, px in rel))
+        eps_l, eps_c, n = 1e-12 * scale, 1e-12 * (scale ** 2), len(rel)
+        orient = lambda a, b, c: (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        on_seg = lambda a, b, c: (min(a[0], b[0]) - eps_l <= c[0] <= max(a[0], b[0]) + eps_l and
+                                  min(a[1], b[1]) - eps_l <= c[1] <= max(a[1], b[1]) + eps_l)
+        for i in range(n):
+            a, b = rel[i], rel[(i + 1) % n]
+            if _math.hypot(b[0] - a[0], b[1] - a[1]) <= eps_l:
+                return "Контур границы содержит совпадающие соседние вершины"
+        for i in range(n):
+            a, b, c = rel[i], rel[(i + 1) % n], rel[(i + 2) % n]
+            if abs(orient(a, b, c)) <= eps_c and ((b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1])) < 0:
+                return "Контур границы содержит обратный проход по ребру"
+        for i in range(n):
+            a, b = rel[i], rel[(i + 1) % n]
+            for j in range(i + 2, n):
+                if i == 0 and j == n - 1:
+                    continue
+                c, d = rel[j], rel[(j + 1) % n]
+                o1, o2, o3, o4 = orient(a, b, c), orient(a, b, d), orient(c, d, a), orient(c, d, b)
+                if (((o1 > eps_c and o2 < -eps_c) or (o1 < -eps_c and o2 > eps_c)) and
+                    ((o3 > eps_c and o4 < -eps_c) or (o3 < -eps_c and o4 > eps_c))) or \
+                   (abs(o1) <= eps_c and on_seg(a, b, c)) or (abs(o2) <= eps_c and on_seg(a, b, d)) or \
+                   (abs(o3) <= eps_c and on_seg(c, d, a)) or (abs(o4) <= eps_c and on_seg(c, d, b)):
+                    return "Контур границы самопересекается"
+        if abs(sum(rel[i][0] * rel[(i + 1) % n][1] - rel[(i + 1) % n][0] * rel[i][1] for i in range(n))) <= eps_c:
+            return "Контур границы вырожден (нулевая площадь)"
+        return None
 
     def _show_point_context_menu(self, pt_idx: int, event):
         """Отображает контекстное меню для точки на 2D схеме по ПКМ"""
@@ -5312,7 +6187,7 @@ class VolumeApp(_AppBase):
         finally:
             self._suppress_tab_switch = False
         # Переключаемся на вкладку схемы в плане только если расчёт прошёл
-        if self.calc_results:
+        if isinstance(self.calc_results, dict) and "error" not in self.calc_results:
             try:
                 self._select_tab(self.TAB_2D)
             except Exception:
@@ -5326,58 +6201,121 @@ class VolumeApp(_AppBase):
         finally:
             self._suppress_tab_switch = False
 
-    def calculate_volume(self, use_tin: bool = None, silent: bool = False):
+    def calculate_volume(self, use_tin: bool = None, silent: bool = False) -> bool:
         """Расчёт объёма. По умолчанию использует активную триангуляцию TIN с учётом всех переброшенных рёбер."""
+        def _fail(msg: str) -> bool:
+            self.calc_results = None
+            self._3d_dirty = True
+            self._diff_dirty = True
+            self._contours_dirty = True
+            self._raw_contours_cache = None
+            inst_dict = self.__dict__
+            txt_w = inst_dict.get("txt_results")
+            if txt_w is not None:
+                try:
+                    txt_w.config(state=tk.NORMAL)
+                    txt_w.delete("1.0", tk.END)
+                    txt_w.insert(tk.END, f"=== ОШИБКА РАСЧЕТА ===\n{msg}\n")
+                    txt_w.config(state=tk.DISABLED)
+                except Exception:
+                    pass
+            upd_fn = inst_dict.get("_update_toolbar_volume_labels") or getattr(type(self), "_update_toolbar_volume_labels", None)
+            if callable(upd_fn):
+                try:
+                    self._update_toolbar_volume_labels()
+                except Exception:
+                    pass
+            if not silent:
+                messagebox.showerror("Ошибка расчета", msg)
+            return False
+
         if not self.points:
+            self.calc_results = None
+            self._3d_dirty = True
+            self._diff_dirty = True
+            self._contours_dirty = True
+            self._raw_contours_cache = None
             if not silent:
                 messagebox.showwarning("Внимание", "Сначала загрузите координаты.")
-            return
+            return False
 
         try:
-            res_val = float(self.ent_res.get().replace(",", "."))
-        except ValueError:
+            res_raw = self.ent_res.get().replace(",", ".").strip()
+            res_val = float(res_raw)
+        except Exception:
             res_val = 0.2
-
-        if len(self.boundary_indices) >= 3:
-            bound_pts = np.array([[self.points[i].x, self.points[i].y, self.points[i].h]
-                                   for i in self.boundary_indices])
-        else:
-            bound_pts = None
-
-        is_two_surfs = self._is_two_surfaces()
-        mean_bound, split_h, work_type = self._get_split_height()
-        is_cut = (work_type == "cut")
-
-        top_list, bot_list = [], []
-        inside_mask = self._ensure_boundary_inside_mask() if (not is_two_surfs and len(self.boundary_indices) >= 3) else None
-        for i, p in enumerate(self.points):
-            if is_two_surfs:
-                # В режиме двух независимых поверхностей точки гарантированно и строго идут в свои массивы
-                if p.surface_type == "top":
-                    top_list.append([p.x, p.y, p.h])
-                elif p.surface_type == "bottom":
-                    bot_list.append([p.x, p.y, p.h])
-                continue
-
-            if i in self.boundary_indices or p.surface_type == "boundary":
-                continue
-
-            # В режиме сшивания по контуру точки за пределами контура не участвуют в расчёте объема данного контура
-            if inside_mask is not None and not (bool(inside_mask[i]) if i < len(inside_mask) else False):
-                continue
-
-            surf = self._get_point_surface(p, mean_bound, split_h, work_type)
-            if surf == "top":
-                top_list.append([p.x, p.y, p.h])
-            elif surf == "bottom":
-                bot_list.append([p.x, p.y, p.h])
-
-        top_arr = np.array(top_list) if top_list else np.empty((0, 3))
-        bot_arr = np.array(bot_list) if bot_list else np.empty((0, 3))
-
-        work_type_param = "grading" if is_two_surfs else ("cut" if is_cut else "fill")
+        if not math.isfinite(res_val) or res_val <= 0:
+            return _fail("Шаг сетки должен быть конечным положительным числом.")
 
         try:
+            n_pts = len(self.points)
+            raw_bounds = list(getattr(self, "boundary_indices", []) or [])
+            if raw_bounds:
+                seen_bounds = set()
+                for idx_pos, bi in enumerate(raw_bounds):
+                    if isinstance(bi, bool) or not isinstance(bi, int):
+                        return _fail(f"Некорректный индекс точки контура: {bi!r}")
+                    if not (0 <= bi < n_pts):
+                        return _fail(f"Индекс точки контура вне диапазона: {bi}")
+                    # Допускаем замыкающую копию первой вершины в конце контура
+                    is_closing = (idx_pos == len(raw_bounds) - 1 and len(raw_bounds) >= 4 and bi == raw_bounds[0])
+                    if not is_closing and bi in seen_bounds:
+                        return _fail(f"Дублирующийся индекс точки контура: {bi}")
+                    seen_bounds.add(bi)
+                    bp = self.points[bi]
+                    if not (math.isfinite(float(bp.x)) and math.isfinite(float(bp.y)) and math.isfinite(float(bp.h))):
+                        return _fail(f"Точка контура #{bi + 1} содержит неконечные координаты (NaN/Inf).")
+
+            if len(raw_bounds) >= 3:
+                bound_pts = np.array([[self.points[i].x, self.points[i].y, self.points[i].h]
+                                       for i in raw_bounds], dtype=float)
+            else:
+                bound_pts = None
+
+            is_two_surfs = self._is_two_surfaces()
+            mean_bound, split_h, work_type = self._get_split_height()
+            is_cut = (work_type == "cut")
+
+            top_list, bot_list = [], []
+            inside_mask = self._ensure_boundary_inside_mask() if (not is_two_surfs and len(raw_bounds) >= 3) else None
+            bound_set = set(raw_bounds)
+            for i, p in enumerate(self.points):
+                if is_two_surfs:
+                    # В режиме двух независимых поверхностей точки гарантированно и строго идут в свои массивы
+                    if p.surface_type == "top":
+                        top_list.append([p.x, p.y, p.h])
+                    elif p.surface_type == "bottom":
+                        bot_list.append([p.x, p.y, p.h])
+                    continue
+
+                if i in bound_set or p.surface_type == "boundary":
+                    continue
+
+                # В режиме сшивания по контуру точки за пределами контура не участвуют в расчёте объема данного контура
+                if inside_mask is not None and not (bool(inside_mask[i]) if i < len(inside_mask) else False):
+                    continue
+
+                surf = self._get_point_surface(p, mean_bound, split_h, work_type)
+                if surf == "top":
+                    top_list.append([p.x, p.y, p.h])
+                elif surf == "bottom":
+                    bot_list.append([p.x, p.y, p.h])
+
+            top_arr = np.array(top_list, dtype=float) if top_list else np.empty((0, 3), dtype=float)
+            bot_arr = np.array(bot_list, dtype=float) if bot_list else np.empty((0, 3), dtype=float)
+
+            if is_two_surfs:
+                for label, arr in (("Верх (top)", top_arr), ("Низ (bottom)", bot_arr)):
+                    if len(arr) < 3:
+                        return _fail(f"Для расчёта по двум независимым поверхностям недостаточно точек в поверхности '{label}' (минимум 3).")
+                    if not np.all(np.isfinite(arr)):
+                        return _fail(f"Поверхность '{label}' содержит неконечные координаты (NaN/Inf).")
+                    xy_local = arr[:, :2] - arr[0, :2]
+                    if np.linalg.matrix_rank(xy_local, tol=1e-9) < 2:
+                        return _fail(f"Точки поверхности '{label}' вырождены (лежат на одной прямой или совпадают).")
+
+            work_type_param = "grading" if is_two_surfs else ("cut" if is_cut else "fill")
+
             from volume_engine import VolumeCalculator
             calc = VolumeCalculator(
                 top_points=top_arr,
@@ -5389,15 +6327,15 @@ class VolumeApp(_AppBase):
             )
 
             # Если TIN ещё не был построен или контур изменился (_tin_dirty) — строим его
-            if (self._tin_simplices is None or len(self._tin_simplices) == 0 or getattr(self, "_tin_dirty", False)) and len(self.boundary_indices) >= 3:
+            if (self._tin_simplices is None or len(self._tin_simplices) == 0 or getattr(self, "_tin_dirty", False)) and len(raw_bounds) >= 3:
                 self._redraw_tin(reset_view=False)
                 self._tin_dirty = False
 
             # Приоритет: если сформированы треугольники TIN (в т.ч. пользовательские переброски),
             # рассчитываем методом TIN с точным построением картограммы и 3D
-            pts_3d = np.array([[p.x, p.y, p.h] for p in self.points])
-            if not is_two_surfs and self._tin_simplices is not None and len(self._tin_simplices) > 0 and len(self.boundary_indices) >= 3:
-                tin_surface_param = "bottom" if is_cut else "top"
+            pts_3d = np.array([[p.x, p.y, p.h] for p in self.points], dtype=float)
+            tin_surface_param = "bottom" if is_cut else "top"
+            if not is_two_surfs and self._tin_simplices is not None and len(self._tin_simplices) > 0 and len(raw_bounds) >= 3:
                 res = calc.calculate_with_custom_tin(
                     pts_2d=self._tin_pts_2d if self._tin_pts_2d is not None else pts_3d[:, :2],
                     simplices=self._tin_simplices,
@@ -5408,13 +6346,21 @@ class VolumeApp(_AppBase):
             else:
                 res = calc.calculate()
 
-            if "error" in res and self._tin_simplices is not None:
-                # Если сохраненная или кастомная триангуляция не подошла,
-                # автоматически перестраиваем стандартную триангуляцию Делоне заново и повторяем
-                self._tin_custom_simplices = None
+            if (
+                not is_two_surfs
+                and "error" in res
+                and self._tin_simplices is not None
+                and self._tin_custom_simplices is None
+                and not self._tin_excluded
+                and len(raw_bounds) >= 3
+            ):
+                # Только если сохранённая автоматическая триангуляция устарела (нет пользовательских
+                # перебросок и исключений), перестраиваем стандартный TIN через _redraw_tin() и повторяем.
                 self._tin_simplices = None
                 self._tin_dirty = True
-                self._rebuild_tin()
+                if hasattr(self, "_redraw_tin"):
+                    self._redraw_tin(reset_view=False)
+                    self._tin_dirty = False
                 if self._tin_simplices is not None and len(self._tin_simplices) > 0:
                     res = calc.calculate_with_custom_tin(
                         pts_2d=self._tin_pts_2d if self._tin_pts_2d is not None else pts_3d[:, :2],
@@ -5423,38 +6369,66 @@ class VolumeApp(_AppBase):
                         pts_3d=pts_3d,
                         tin_surface=tin_surface_param
                     )
-                if "error" in res:
-                    res = calc.calculate()
 
             if "error" in res:
-                if not silent:
-                    messagebox.showerror("Ошибка расчета", res["error"])
-                return
+                return _fail(res["error"])
+
+            # Для реальных съёмок со слегка смещёнными гранями (две независимые поверхности,
+            # частичное перекрытие >= 50% без полного расхождения) transparently достраиваем края
+            # и сохраняем строгие метрики перекрытия в отчёте.
+            if is_two_surfs:
+                strict_ratio = float(res.get("overlap_ratio", 1.0))
+                if math.isfinite(strict_ratio) and 0.50 <= strict_ratio < 0.9999:
+                    strict_res = res
+                    calc_ext = VolumeCalculator(
+                        top_points=top_arr,
+                        bottom_points=bot_arr,
+                        boundary_points=bound_pts,
+                        grid_resolution=res_val,
+                        work_type=work_type_param,
+                        stitching=False,
+                        allow_extrapolation=True,
+                    )
+                    ext_res = calc_ext.calculate()
+                    if "error" not in ext_res:
+                        ext_res["extrapolated"] = True
+                        ext_res["overlap_ratio"] = strict_ratio
+                        ext_res["strict_overlap_area_2d"] = float(strict_res.get("area_2d", 0.0))
+                        ext_res["strict_v_net"] = float(strict_res.get("v_net", 0.0))
+                        ext_res["boundary_area_2d"] = float(
+                            ext_res.get("boundary_area_2d", strict_res.get("boundary_area_2d", ext_res.get("area_2d", 0.0)))
+                        )
+                        res = ext_res
 
             self.calc_results = res
             self._display_results(res)
 
             # Ленивое обновление 3D поверхности и картограммы
-            current_tab = self.tabview.get() if hasattr(self, "tabview") else None
-            if not getattr(self, "_suppress_tab_switch", False):
+            inst_dict = self.__dict__
+            tabview_w = inst_dict.get("tabview")
+            current_tab = tabview_w.get() if tabview_w is not None else None
+            if not inst_dict.get("_suppress_tab_switch", False):
                 try:
-                    if current_tab == self.TAB_2D:
+                    if current_tab == inst_dict.get("TAB_2D", getattr(type(self), "TAB_2D", None)):
                         self._select_tab(self.TAB_DIFF)
                         current_tab = self.TAB_DIFF
                 except Exception:
                     pass
 
-            if current_tab == self.TAB_3D:
+            tab_3d = inst_dict.get("TAB_3D", getattr(type(self), "TAB_3D", None))
+            tab_diff = inst_dict.get("TAB_DIFF", getattr(type(self), "TAB_DIFF", None))
+            tab_contours = inst_dict.get("TAB_CONTOURS", getattr(type(self), "TAB_CONTOURS", "Горизонтали"))
+            if current_tab == tab_3d and current_tab is not None:
                 self._redraw_3d(res)
                 self._3d_dirty = False
                 self._diff_dirty = True
                 self._contours_dirty = True
-            elif current_tab == self.TAB_DIFF:
+            elif current_tab == tab_diff and current_tab is not None:
                 self._redraw_diff(res)
                 self._diff_dirty = False
                 self._3d_dirty = True
                 self._contours_dirty = True
-            elif current_tab == getattr(self, "TAB_CONTOURS", "Горизонтали"):
+            elif current_tab == tab_contours and current_tab is not None:
                 self._redraw_contours()
                 self._contours_dirty = False
                 self._3d_dirty = True
@@ -5468,27 +6442,37 @@ class VolumeApp(_AppBase):
             self._auto_save_report(res)
 
             # Автосохранение состояния проекта с дебаунсингом
-            if self._current_file_path:
+            if inst_dict.get("_current_file_path"):
                 self._schedule_auto_save()
+            return True
 
         except Exception as e:
-            if not silent:
-                messagebox.showerror("Ошибка", f"Ошибка расчета объема:\n{str(e)}")
+            return _fail(f"Ошибка расчета объема:\n{str(e)}")
 
     def _auto_save_report(self, r: dict):
-        """Автоматически сохраняет отчёт в текстовый файл папки проекта"""
-        if not self._current_project_dir:
+        """Автоматически атомарно сохраняет отчёт в текстовый файл папки проекта."""
+        proj_dir = self.__dict__.get("_current_project_dir")
+        if not proj_dir:
             return
         folder_name = os.path.basename(self._current_project_dir)
         base_name = self._strip_date_from_folder_name(folder_name) or folder_name
         report_path = os.path.join(self._current_project_dir, f"{base_name}_report.txt")
+        tmp_path = report_path + ".tmp"
         try:
             report_text = self.txt_results.get("1.0", tk.END)
-            with open(report_path, "w", encoding="utf-8") as f:
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 f.write(report_text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, report_path)
             self.lbl_report_status.configure(
                 text=f"✓ Отчёт: {os.path.basename(report_path)}")
         except Exception as e:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
             self.lbl_report_status.configure(text=f"⚠ Не удалось сохранить отчёт: {e}")
 
     def _display_results(self, r: dict):
@@ -5505,6 +6489,30 @@ class VolumeApp(_AppBase):
             f"• Шаг сетки:              {r.get('grid_resolution', 0):>10.3f} м\n"
         )
 
+        overlap_note = ""
+        overlap_ratio = r.get("overlap_ratio", 1.0)
+        if r.get("extrapolated", False):
+            strict_area = r.get("strict_overlap_area_2d", r.get("area_2d", 0.0))
+            bnd_area = r.get("boundary_area_2d", r.get("area_2d", 0.0))
+            strict_v = r.get("strict_v_net")
+            strict_v_line = (
+                f"• Строгий объём (без экстр.): {strict_v:>9.3f} м³\n"
+                if strict_v is not None else ""
+            )
+            overlap_note = (
+                f"\n[!] Экстраполяция краёв (смещённые грани)\n"
+                f"• Перекрытие (строго):    {overlap_ratio * 100:>9.1f} %\n"
+                f"• Общая область (2D):     {strict_area:>10.3f} / {bnd_area:.3f} м²\n"
+                + strict_v_line
+            )
+        elif overlap_ratio < 0.9999:
+            bnd_area = r.get("boundary_area_2d", r.get("area_2d", 0.0))
+            overlap_note = (
+                f"\n[!] Расчёт только в области перекрытия\n"
+                f"• Перекрытие (строго):    {overlap_ratio * 100:>9.1f} %\n"
+                f"• Площадь контура (2D):   {bnd_area:>10.3f} м²\n"
+            )
+
         report = (
             f"=== {APP_TITLE} ===\n"
             f"=== РЕЗУЛЬТАТЫ РАСЧЕТА ОБЪЕМА ===\n"
@@ -5519,6 +6527,7 @@ class VolumeApp(_AppBase):
             f"• Макс. мощность слоя:    {r['max_thickness']:>10.3f} м\n"
             f"• Мин. мощность слоя:     {r['min_thickness']:>10.3f} м\n"
             + method_line
+            + overlap_note
         )
         self.txt_results.insert(tk.END, report)
         self.txt_results.config(state=tk.DISABLED)
@@ -5641,8 +6650,32 @@ class VolumeApp(_AppBase):
             return True
         return False
 
+    def _invalidate_calc_results(self):
+        """Сбрасывает устаревший расчёт объёма и помечает зависимые представления/отчёт как неактуальные (не трогая TIN)."""
+        self.calc_results = None
+        self._raw_contours_cache = None
+        self._3d_dirty = True
+        self._diff_dirty = True
+        self._contours_dirty = True
+        inst_dict = self.__dict__
+        txt_w = inst_dict.get("txt_results")
+        if txt_w is not None:
+            try:
+                txt_w.config(state=tk.NORMAL)
+                txt_w.delete("1.0", tk.END)
+                txt_w.insert(tk.END, "=== РАСЧЁТ УСТАРЕЛ ===\nГеометрия изменена. Выполните пересчёт объема.\n")
+                txt_w.config(state=tk.DISABLED)
+            except Exception:
+                pass
+        upd_fn = inst_dict.get("_update_toolbar_volume_labels") or getattr(type(self), "_update_toolbar_volume_labels", None)
+        if callable(upd_fn):
+            try:
+                self._update_toolbar_volume_labels()
+            except Exception:
+                pass
+
     def _invalidate_boundary_cache(self):
-        """Сбрасывает кешированный интерполятор контура и классификацию поверхностей при любых изменениях геометрии"""
+        """Сбрасывает кешированный интерполятор контура, классификацию поверхностей и устаревший расчёт при изменениях геометрии."""
         self._boundary_interpolator_cache = None
         self._boundary_path_cache = None
         self._local_surface_threshold = None
@@ -5652,6 +6685,27 @@ class VolumeApp(_AppBase):
         self._boundary_inside_cache = None
         self._boundary_indices_set = None
         self._2d_visible_mask_cache = None
+        self._raw_contours_cache = None
+        self.calc_results = None
+        self._3d_dirty = True
+        self._diff_dirty = True
+        self._contours_dirty = True
+        inst_dict = self.__dict__
+        txt_w = inst_dict.get("txt_results")
+        if txt_w is not None:
+            try:
+                txt_w.config(state=tk.NORMAL)
+                txt_w.delete("1.0", tk.END)
+                txt_w.insert(tk.END, "=== РАСЧЁТ УСТАРЕЛ ===\nГеометрия изменена. Выполните пересчёт объема.\n")
+                txt_w.config(state=tk.DISABLED)
+            except Exception:
+                pass
+        upd_fn = inst_dict.get("_update_toolbar_volume_labels") or getattr(type(self), "_update_toolbar_volume_labels", None)
+        if callable(upd_fn):
+            try:
+                self._update_toolbar_volume_labels()
+            except Exception:
+                pass
 
     def _get_boundary_path(self):
         """Возвращает кешированный mpl_path.Path полигона контура сшивания."""
@@ -6874,7 +7928,20 @@ class VolumeApp(_AppBase):
         return safe.strip("_") or "Схема"
 
     def _save_tab_image(self, fig, tab_name: str):
-        """Сохраняет изображение схемы в папку проекта с именем активной вкладки"""
+        """Сохраняет изображение схемы в папку проекта с именем активной вкладки."""
+        inst_dict = self.__dict__
+        calc_dependent = {
+            inst_dict.get("TAB_DIFF", getattr(type(self), "TAB_DIFF", "Картограмма")),
+            inst_dict.get("TAB_3D", getattr(type(self), "TAB_3D", "3D")),
+            "diff",
+            "3d",
+        }
+        if tab_name in calc_dependent:
+            cur_res = inst_dict.get("calc_results")
+            if not isinstance(cur_res, dict) or "error" in cur_res:
+                messagebox.showwarning("Внимание", "Сначала выполните корректный расчёт объема.", parent=self)
+                return False
+
         proj_dir = self._current_project_dir if self._current_project_dir else get_projects_dir()
         try:
             os.makedirs(proj_dir, exist_ok=True)
@@ -6901,11 +7968,18 @@ class VolumeApp(_AppBase):
             except Exception:
                 pass
 
+        tmp_path = out_path + ".tmp.png"
         try:
-            fig.savefig(out_path, dpi=300, bbox_inches="tight")
+            fig.savefig(tmp_path, dpi=300, bbox_inches="tight")
+            os.replace(tmp_path, out_path)
             self.lbl_report_status.configure(text=f"✓ Схема сохранена: {filename}")
             messagebox.showinfo("Сохранено", f"Файл {filename} сохранен в папку проекта.", parent=self)
         except Exception as e:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
             messagebox.showerror("Ошибка", f"Не удалось сохранить изображение:\n{e}")
         finally:
             for ann in temp_annotations:
@@ -6915,8 +7989,8 @@ class VolumeApp(_AppBase):
                     pass
 
     def _save_report_to_project(self):
-        """Сохраняет результаты расчета напрямую в текстовый файл папки проекта"""
-        if not self.calc_results:
+        """Атомарно сохраняет результаты расчета напрямую в текстовый файл папки проекта."""
+        if not self.calc_results or (isinstance(self.calc_results, dict) and "error" in self.calc_results):
             messagebox.showwarning("Внимание", "Сначала выполните расчет объема.")
             return
         proj_dir = self._current_project_dir if self._current_project_dir else get_projects_dir()
@@ -6928,17 +8002,26 @@ class VolumeApp(_AppBase):
         base_name = self._strip_date_from_folder_name(folder_name) or folder_name
         filename = f"{base_name}_report.txt"
         report_path = os.path.join(proj_dir, filename)
+        tmp_path = report_path + ".tmp"
         try:
             if hasattr(self.txt_results, "get"):
                 report_text = self.txt_results.get("1.0", tk.END)
             else:
                 report_text = str(self.txt_results)
-            with open(report_path, "w", encoding="utf-8") as out:
+            with open(tmp_path, "w", encoding="utf-8") as out:
                 out.write(report_text)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp_path, report_path)
             if hasattr(self, "lbl_report_status") and self.lbl_report_status:
                 self.lbl_report_status.configure(text=f"✓ Отчёт сохранен: {filename}")
             messagebox.showinfo("Сохранено", f"Файл {filename} сохранен в папку проекта.", parent=self)
         except Exception as e:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
             messagebox.showerror("Ошибка", f"Не удалось сохранить отчет:\n{e}", parent=self)
 
     def _get_themed_toolbar_icon(self, name: str, is_dark: bool):
@@ -7155,13 +8238,33 @@ class VolumeApp(_AppBase):
                     out_path, coord_swap=True
                 )
             elif tab_name == self.TAB_TIN:
-                tin_simps = getattr(self, "tin_simplices", None)
+                raw_simps = self.__dict__.get("_tin_simplices")
+                excl = set(self.__dict__.get("_tin_excluded") or set())
+                if raw_simps is not None and len(raw_simps) > 0 and excl:
+                    kept = [s for idx, s in enumerate(raw_simps) if idx not in excl]
+                    tin_simps = np.array(kept, dtype=int) if kept else np.empty((0, 3), dtype=int)
+                else:
+                    tin_simps = raw_simps
                 ok, msg = export_tin_dxf(
                     self.calc_results, self.points, self.boundary_indices,
                     tin_simps, out_path, coord_swap=True
                 )
             elif tab_name == getattr(self, "TAB_CONTOURS", "Горизонтали"):
-                c_step = getattr(self, "contour_step", None)
+                c_step = None
+                cbo_step = self.__dict__.get("cbo_contour_step")
+                if cbo_step is not None:
+                    raw_step = str(cbo_step.get() or "").strip()
+                    if raw_step and raw_step != "Авто":
+                        try:
+                            parsed_step = float(raw_step.replace(",", "."))
+                            if math.isfinite(parsed_step) and parsed_step > 0:
+                                c_step = parsed_step
+                        except Exception:
+                            c_step = None
+                if c_step is None:
+                    cached_step = self.__dict__.get("contour_step")
+                    if isinstance(cached_step, (int, float)) and math.isfinite(cached_step) and cached_step > 0:
+                        c_step = float(cached_step)
                 ok, msg = export_contours_dxf(
                     self.calc_results, self.points, self.boundary_indices,
                     out_path, contour_step=c_step, coord_swap=True
@@ -7472,10 +8575,15 @@ class VolumeApp(_AppBase):
         simplices_list[t2] = list(new_t2)
         self._tin_simplices = np.array(simplices_list)
         self._tin_custom_simplices = [tuple(s) for s in simplices_list]
+        self._tin_custom_surface = self.__dict__.get("_tin_active_surface")
 
-        # Если треугольники были исключены — активируем их
+        # Если треугольники были исключены — активируем их и инвалидируем старый расчёт
         self._tin_excluded.discard(t1)
         self._tin_excluded.discard(t2)
+        if callable(getattr(type(self), "_invalidate_calc_results", None)):
+            self._invalidate_calc_results()
+        else:
+            self.calc_results = None
 
         # Перерисовываем TIN без сброса масштаба
         self._redraw_tin(reset_view=False)
@@ -7561,11 +8669,21 @@ class VolumeApp(_AppBase):
                 self._tin_updating_selection = False
 
         if not self.points:
+            self._tin_simplices = None
+            self._tin_pts_2d = None
+            self._tin_selected_idx = None
+            self._tin_patches = []
+            self._tin_dirty = True
             self.lbl_tin_stats.configure(text="Точки не загружены")
             self.canvas_tin.draw()
             return
 
         if len(self.boundary_indices) < 3:
+            self._tin_simplices = None
+            self._tin_pts_2d = None
+            self._tin_selected_idx = None
+            self._tin_patches = []
+            self._tin_dirty = True
             self.ax_tin.text(0.5, 0.5,
                              "Контур не выбран.\nЗадайте контур на вкладке '2D Схема в плане' (минимум 3 точки).",
                              transform=self.ax_tin.transAxes, ha='center', va='center',
@@ -7605,6 +8723,11 @@ class VolumeApp(_AppBase):
                         included_indices.append(i)
 
         if len(included_indices) < 3:
+            self._tin_simplices = None
+            self._tin_pts_2d = None
+            self._tin_selected_idx = None
+            self._tin_patches = []
+            self._tin_dirty = True
             self.ax_tin.text(0.5, 0.5, "Недостаточно точек внутри контура для триангуляции.",
                              transform=self.ax_tin.transAxes, ha='center', va='center',
                              fontsize=11, color='#7f8c8d')
@@ -7612,20 +8735,37 @@ class VolumeApp(_AppBase):
             self.canvas_tin.draw()
             return
 
-        # Если есть сохранённая пользовательская триангуляция, используем её
+        # Если есть сохранённая пользовательская триангуляция, используем её только если
+        # она соответствует текущей поверхности и все вершины входят в included_indices.
         kept_simplices = None
+        included_set = set(included_indices)
+        custom_surf = self.__dict__.get("_tin_custom_surface")
         if self._tin_custom_simplices is not None and len(self._tin_custom_simplices) > 0:
             n_pts = len(self.points)
-            if all(len(s) == 3 and all(0 <= v < n_pts for v in s) for s in self._tin_custom_simplices):
+            surf_ok = (custom_surf is None or custom_surf == target_working_surf)
+            verts_ok = all(
+                len(s) == 3 and all(0 <= v < n_pts and v in included_set for v in s)
+                for s in self._tin_custom_simplices
+            )
+            if surf_ok and verts_ok:
                 kept_simplices = [list(s) for s in self._tin_custom_simplices]
+            elif not surf_ok:
+                # Не перезатираем пользовательскую сетку другой поверхности — просто строим актуальный Delaunay для отображения
+                kept_simplices = None
             else:
                 self._tin_custom_simplices = None
+                self._tin_custom_surface = None
 
         if kept_simplices is None:
             pts_included = np.array([[self.points[i].x, self.points[i].y] for i in included_indices])
             try:
                 tri = Delaunay(pts_included)
             except Exception as e:
+                self._tin_simplices = None
+                self._tin_pts_2d = None
+                self._tin_selected_idx = None
+                self._tin_patches = []
+                self._tin_dirty = True
                 self.ax_tin.text(0.5, 0.5, f"Ошибка построения триангуляции:\n{e}",
                                  transform=self.ax_tin.transAxes, ha='center', va='center',
                                  fontsize=10, color='red')
@@ -7648,8 +8788,58 @@ class VolumeApp(_AppBase):
                 p2_idx = included_indices[simplex[2]]
                 kept_simplices.append((p0_idx, p1_idx, p2_idx))
 
+        prev_active_surf = self.__dict__.get("_tin_active_surface")
+        prev_simps = self.__dict__.get("_tin_simplices")
+        prev_sel_idx = self.__dict__.get("_tin_selected_idx")
+        prev_sel_tri = None
+        if (
+            prev_simps is not None
+            and len(prev_simps) > 0
+            and isinstance(prev_sel_idx, int)
+            and 0 <= prev_sel_idx < len(prev_simps)
+        ):
+            prev_sel_tri = tuple(sorted(int(v) for v in prev_simps[prev_sel_idx]))
+
+        excl_map = self.__dict__.get("_tin_excluded_by_surface")
+        if not isinstance(excl_map, dict):
+            excl_map = {}
+            self._tin_excluded_by_surface = excl_map
+
+        # Сохраняем/восстанавливаем исключения по каноническим треугольникам ТОЛЬКО при наличии
+        # реальной предыдущей сетки (чтобы загрузка сохранённых исключений нового проекта не затиралась).
+        has_prev_mesh = (prev_active_surf is not None and prev_simps is not None and len(prev_simps) > 0)
+        if has_prev_mesh:
+            prev_excl = set(self.__dict__.get("_tin_excluded") or set())
+            saved_tris = set()
+            for idx_e in prev_excl:
+                if 0 <= idx_e < len(prev_simps):
+                    saved_tris.add(tuple(sorted(int(v) for v in prev_simps[idx_e])))
+            excl_map[prev_active_surf] = saved_tris
+
         self._tin_simplices = np.array(kept_simplices) if kept_simplices else np.empty((0, 3), dtype=int)
         self._tin_pts_2d = np.array([[p.x, p.y] for p in self.points])
+        self._tin_active_surface = target_working_surf
+
+        if has_prev_mesh:
+            restored_tris = excl_map.get(target_working_surf, set())
+            new_excl = {
+                idx_s
+                for idx_s, tri_s in enumerate(kept_simplices)
+                if tuple(sorted(int(v) for v in tri_s)) in restored_tris
+            }
+            self._tin_excluded = new_excl
+
+            if prev_active_surf != target_working_surf:
+                self._tin_selected_idx = None
+            elif prev_sel_tri is not None:
+                remapped_sel = None
+                for idx_s, tri_s in enumerate(kept_simplices):
+                    if tuple(sorted(int(v) for v in tri_s)) == prev_sel_tri:
+                        remapped_sel = idx_s
+                        break
+                self._tin_selected_idx = remapped_sel
+            else:
+                self._tin_selected_idx = None
 
         # 1. Отрисовка треугольников основного TIN с учетом геоморфологии
         self._tin_patches = []
@@ -7863,7 +9053,12 @@ class VolumeApp(_AppBase):
                 self._tin_excluded.discard(idx)
             else:
                 self._tin_excluded.add(idx)
+            if callable(getattr(type(self), "_invalidate_calc_results", None)):
+                self._invalidate_calc_results()
+            else:
+                self.calc_results = None
             self._redraw_tin(reset_view=False)
+            self.save_project_state(self._current_file_path)
 
         TINTableDialog(
             parent=self,
@@ -8007,18 +9202,32 @@ class VolumeApp(_AppBase):
                 self._tin_excluded.discard(idx)
             else:
                 self._tin_excluded.add(idx)
+        if callable(getattr(type(self), "_invalidate_calc_results", None)):
+            self._invalidate_calc_results()
+        else:
+            self.calc_results = None
         self._redraw_tin(reset_view=False)
         self.save_project_state(self._current_file_path)
 
     def _tin_reset(self):
         """Восстанавливает все исключённые треугольники"""
         self._tin_excluded.clear()
+        self._tin_excluded_by_surface = {}
+        if callable(getattr(type(self), "_invalidate_calc_results", None)):
+            self._invalidate_calc_results()
+        else:
+            self.calc_results = None
         self._redraw_tin(reset_view=False)
         self.save_project_state(self._current_file_path)
 
     def _tin_reset_to_delaunay(self):
         """Сбрасывает все ручные переброски рёбер обратно к исходной триангуляции Делоне"""
         self._tin_custom_simplices = None
+        self._tin_custom_surface = None
+        if callable(getattr(type(self), "_invalidate_calc_results", None)):
+            self._invalidate_calc_results()
+        else:
+            self.calc_results = None
         self._redraw_tin(reset_view=False)
         self.save_project_state(self._current_file_path)
         if len(self.boundary_indices) >= 3:
@@ -8276,6 +9485,7 @@ class VolumeApp(_AppBase):
                     simplices_list[t2] = list(new_t2)
                     self._tin_simplices = np.array(simplices_list)
                     self._tin_custom_simplices = [tuple(s) for s in simplices_list]
+                    self._tin_custom_surface = self.__dict__.get("_tin_active_surface")
 
                     self._tin_excluded.discard(t1)
                     self._tin_excluded.discard(t2)
@@ -8292,7 +9502,12 @@ class VolumeApp(_AppBase):
         if snap_undo:
             self._undo_stack.append(("auto_flip_group", snap_undo))
 
-        # Перерисовываем TIN
+        # Перерисовываем TIN и инвалидируем устаревший расчёт при изменении рёбер
+        if total_flips > 0:
+            if callable(getattr(type(self), "_invalidate_calc_results", None)):
+                self._invalidate_calc_results()
+            else:
+                self.calc_results = None
         self._redraw_tin(reset_view=False)
 
         if total_flips == 0:

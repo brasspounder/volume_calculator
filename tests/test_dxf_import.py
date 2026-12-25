@@ -187,3 +187,37 @@ def test_dxf_import_invalid_file():
     ok, pts, _, _, msg = extract_dxf_geometry("non_existent_file_12345.dxf")
     assert ok is False
     assert len(pts) == 0
+
+
+def test_extract_dxf_bottom_only_layer_filter(tmp_path):
+    dxf_path = tmp_path / "bottom_only.dxf"
+    doc = ezdxf.new()
+    doc.layers.new("bottom")
+    doc.layers.new("unrelated")
+    msp = doc.modelspace()
+    msp.add_point((1, 2, 3), dxfattribs={"layer": "bottom"})
+    msp.add_point((4, 5, 6), dxfattribs={"layer": "unrelated"})
+    doc.saveas(str(dxf_path))
+
+    ok, pts, _, is_two_s, _ = extract_dxf_geometry(str(dxf_path), bottom_layers=["bottom"])
+    assert ok is True
+    assert is_two_s is False
+    assert len(pts) == 1
+    assert pts[0].surface_type == "bottom"
+
+
+def test_extract_dxf_top_only_layer_filter(tmp_path):
+    dxf_path = tmp_path / "top_only.dxf"
+    doc = ezdxf.new()
+    doc.layers.new("top")
+    doc.layers.new("unrelated")
+    msp = doc.modelspace()
+    msp.add_point((1, 2, 3), dxfattribs={"layer": "top"})
+    msp.add_point((4, 5, 6), dxfattribs={"layer": "unrelated"})
+    doc.saveas(str(dxf_path))
+
+    ok, pts, _, is_two_s, _ = extract_dxf_geometry(str(dxf_path), top_layers=["top"])
+    assert ok is True
+    assert is_two_s is False
+    assert len(pts) == 1
+    assert pts[0].surface_type == "top"

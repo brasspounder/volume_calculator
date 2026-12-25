@@ -32,6 +32,9 @@ def calc_3d_stride(grid: np.ndarray | None, target_dim: int = 45) -> tuple[int, 
     Это обеспечивает гладкое интерактивное вращение 3D сцены (30+ FPS) в Matplotlib
     без визуальной деградации геометрии. Для сеток размером <= target_dim возвращает (1, 1).
     """
+    if isinstance(target_dim, bool) or not isinstance(target_dim, (int, np.integer)) or int(target_dim) <= 0:
+        raise ValueError(f"target_dim должен быть положительным целым числом, получено: {target_dim!r}")
+    target_dim = int(target_dim)
     if grid is None or not hasattr(grid, "shape") or len(grid.shape) < 2:
         return 2, 2
     rows, cols = grid.shape[:2]
@@ -78,7 +81,9 @@ class PlainOffsetFormatter(ScalarFormatter):
         if not self._useOffset:
             self.offset = 0
             return
-        locs = self._locs
+        locs = getattr(self, "_locs", None)
+        if locs is None:
+            locs = getattr(self, "locs", ())
         if not len(locs):
             self.offset = 0
             return
@@ -115,7 +120,10 @@ class PlainOffsetFormatter(ScalarFormatter):
             self.offset = sign * base
 
     def get_offset(self):
-        if len(self._locs) == 0:
+        locs = getattr(self, "_locs", None)
+        if locs is None:
+            locs = getattr(self, "locs", ())
+        if len(locs) == 0:
             return ""
         if self.offset:
             val = self.offset
@@ -175,7 +183,7 @@ class PointEditDialog(tk.Toplevel):
             self.ent_h.insert(0, f"{point.h:.3f}")
 
         ctk.CTkLabel(frame, text="Тип поверхности:").grid(row=4, column=0, sticky=tk.W, pady=5, padx=(0, 10))
-        self.cbo_surf = ctk.CTkComboBox(frame, values=["auto", "top", "bottom", "boundary"], width=200)
+        self.cbo_surf = ctk.CTkComboBox(frame, values=["auto", "top", "bottom", "boundary"], width=200, state="readonly")
         self.cbo_surf.grid(row=4, column=1, sticky=tk.EW, pady=5)
         if point:
             cur_surf = point.surface_type if point.surface_type in ["auto", "top", "bottom", "boundary"] else "auto"
@@ -217,23 +225,32 @@ class PointEditDialog(tk.Toplevel):
 
         try:
             x_val = float(self.ent_x.get().replace(",", ".").strip())
+            if not math.isfinite(x_val):
+                raise ValueError("non-finite")
         except ValueError:
             messagebox.showwarning("Внимание", "Некорректная координата X (Север).", parent=self)
             return
 
         try:
             y_val = float(self.ent_y.get().replace(",", ".").strip())
+            if not math.isfinite(y_val):
+                raise ValueError("non-finite")
         except ValueError:
             messagebox.showwarning("Внимание", "Некорректная координата Y (Восток).", parent=self)
             return
 
         try:
             h_val = float(self.ent_h.get().replace(",", ".").strip())
+            if not math.isfinite(h_val):
+                raise ValueError("non-finite")
         except ValueError:
             messagebox.showwarning("Внимание", "Некорректная высота H.", parent=self)
             return
 
         surf_type = self.cbo_surf.get()
+        if surf_type not in ("auto", "top", "bottom", "boundary"):
+            messagebox.showwarning("Внимание", "Недопустимый тип поверхности.", parent=self)
+            return
         self.result = (id_str, x_val, y_val, h_val, surf_type)
         self.destroy()
 
@@ -271,20 +288,26 @@ class CoordinateRemapDialog(tk.Toplevel):
         self.result_mapping = None
 
         self.sample_rows = []
-        if os.path.exists(filepath):
-            with open(filepath, "r", encoding="utf-8-sig", errors="ignore") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line or line.startswith("#") or line.startswith("//"):
+        if filepath and os.path.exists(filepath):
+            try:
+                from geo_parser import read_text_auto_encoding, _split_survey_line
+                content = read_text_auto_encoding(filepath)
+                for raw_line in content.splitlines():
+                    line = raw_line.rstrip("\r\n").lstrip("\ufeff")
+                    if not line.strip():
                         continue
-                    if "," in line or ";" in line or "\t" in line:
-                        parts = [p.strip() for p in re.split(r"[,;\t]+", line) if p.strip()]
-                    else:
-                        parts = [p.strip() for p in line.split() if p.strip()]
-                    if parts:
+                    stripped_l = line.lstrip()
+                    if stripped_l.startswith("#") or stripped_l.startswith("//"):
+                        continue
+                    parts = _split_survey_line(line)
+                    if parts and not all(p == "" for p in parts):
                         self.sample_rows.append(parts)
                     if len(self.sample_rows) >= 12:
                         break
+            except Exception as e:
+                messagebox.showerror("Ошибка чтения файла", f"Не удалось прочитать файл координат:\n{e}", parent=self)
+                self.destroy()
+                return
 
         self.num_cols = max([len(r) for r in self.sample_rows]) if self.sample_rows else 4
         self._col_options = [f"Колонка {i+1}" for i in range(self.num_cols)]
@@ -399,17 +422,19 @@ class CoordinateRemapDialog(tk.Toplevel):
         if self.sample_rows:
             first_row = self.sample_rows[0]
             for idx, p in enumerate(first_row):
-                if ":" in p:
+                if not p or ":" in p:
                     continue
                 clean = p.replace(",", ".")
                 try:
                     val = float(clean)
+                    if not math.isfinite(val):
+                        continue
                     int_len = len(clean.lstrip("+-").split(".")[0])
                     if int_len == 6:
                         def_x = idx
                     elif int_len == 7:
                         def_y = idx
-                    elif int_len <= 3 and idx not in [def_x, def_y]:
+                    elif int_len <= 3 and idx not in [def_x, def_y] and not (idx == 0 and len(first_row) >= 4):
                         def_z = idx
                 except ValueError:
                     pass
@@ -433,25 +458,25 @@ class CoordinateRemapDialog(tk.Toplevel):
 
         lbl_id = ctk.CTkLabel(map_frame, text="ID / Имя:", font=f_lbl)
         lbl_id.grid(row=0, column=0, sticky=tk.E, padx=(4, 6), pady=6)
-        self.cbo_id = ctk.CTkComboBox(map_frame, values=col_options, width=150, font=f_cbo, dropdown_font=f_drop)
+        self.cbo_id = ctk.CTkComboBox(map_frame, values=col_options, width=150, font=f_cbo, dropdown_font=f_drop, state="readonly")
         self.cbo_id.grid(row=0, column=1, sticky=tk.W, padx=(0, 24), pady=6)
         self.cbo_id.set(col_options[min(def_id, self.num_cols - 1)])
 
         lbl_x = ctk.CTkLabel(map_frame, text="Север X (м):", font=f_lbl_b)
         lbl_x.grid(row=0, column=2, sticky=tk.E, padx=(6, 6), pady=6)
-        self.cbo_x = ctk.CTkComboBox(map_frame, values=col_options, width=150, font=f_cbo, dropdown_font=f_drop)
+        self.cbo_x = ctk.CTkComboBox(map_frame, values=col_options, width=150, font=f_cbo, dropdown_font=f_drop, state="readonly")
         self.cbo_x.grid(row=0, column=3, sticky=tk.W, padx=(0, 20), pady=6)
         self.cbo_x.set(col_options[min(def_x, self.num_cols - 1)])
 
         lbl_z = ctk.CTkLabel(map_frame, text="Высота Z / H (м):", font=f_lbl)
         lbl_z.grid(row=1, column=0, sticky=tk.E, padx=(4, 6), pady=6)
-        self.cbo_z = ctk.CTkComboBox(map_frame, values=col_options, width=150, font=f_cbo, dropdown_font=f_drop)
+        self.cbo_z = ctk.CTkComboBox(map_frame, values=col_options, width=150, font=f_cbo, dropdown_font=f_drop, state="readonly")
         self.cbo_z.grid(row=1, column=1, sticky=tk.W, padx=(0, 24), pady=6)
         self.cbo_z.set(col_options[min(def_z, self.num_cols - 1)])
 
         lbl_y = ctk.CTkLabel(map_frame, text="Восток Y (м):", font=f_lbl_b)
         lbl_y.grid(row=1, column=2, sticky=tk.E, padx=(6, 6), pady=6)
-        self.cbo_y = ctk.CTkComboBox(map_frame, values=col_options, width=150, font=f_cbo, dropdown_font=f_drop)
+        self.cbo_y = ctk.CTkComboBox(map_frame, values=col_options, width=150, font=f_cbo, dropdown_font=f_drop, state="readonly")
         self.cbo_y.grid(row=1, column=3, sticky=tk.W, padx=(0, 20), pady=6)
         self.cbo_y.set(col_options[min(def_y, self.num_cols - 1)])
 
@@ -497,14 +522,57 @@ class CoordinateRemapDialog(tk.Toplevel):
 
     def _on_apply(self):
         col_options = self._col_options
-        def _idx(cbo):
+
+        def _idx(cbo, label):
             val = cbo.get()
-            return col_options.index(val) if val in col_options else 0
+            if val not in col_options:
+                raise ValueError(f"Некорректный выбор колонки для поля «{label}»: {val!r}")
+            return col_options.index(val)
+
+        try:
+            id_i = _idx(self.cbo_id, "ID / Имя")
+            x_i = _idx(self.cbo_x, "Север X")
+            y_i = _idx(self.cbo_y, "Восток Y")
+            z_i = _idx(self.cbo_z, "Высота Z / H")
+        except ValueError as e:
+            messagebox.showwarning("Внимание", str(e), parent=self)
+            return
+
+        if len({x_i, y_i, z_i}) < 3:
+            messagebox.showwarning(
+                "Внимание",
+                "Колонки X, Y и Z/H должны быть различными.",
+                parent=self,
+            )
+            return
+
+        sample_rows = getattr(self, "sample_rows", None)
+        if sample_rows:
+            valid_sample = 0
+            for row in sample_rows:
+                try:
+                    if x_i >= len(row) or y_i >= len(row) or z_i >= len(row):
+                        continue
+                    xv = float(row[x_i].replace(",", ".").strip())
+                    yv = float(row[y_i].replace(",", ".").strip())
+                    zv = float(row[z_i].replace(",", ".").strip())
+                    if math.isfinite(xv) and math.isfinite(yv) and math.isfinite(zv):
+                        valid_sample += 1
+                except (ValueError, TypeError):
+                    continue
+            if valid_sample == 0:
+                messagebox.showwarning(
+                    "Внимание",
+                    "В выбранных колонках X, Y, Z/H не найдено ни одной строки с конечными числовыми значениями.",
+                    parent=self,
+                )
+                return
+
         self.result_mapping = {
-            "id": _idx(self.cbo_id),
-            "x":  _idx(self.cbo_x),
-            "y":  _idx(self.cbo_y),
-            "z":  _idx(self.cbo_z),
+            "id": id_i,
+            "x": x_i,
+            "y": y_i,
+            "z": z_i,
         }
         self.destroy()
 
@@ -545,7 +613,7 @@ class QuickAddPointDialog(tk.Toplevel):
         self.ent_h.grid(row=2, column=1, sticky=tk.EW, pady=4)
 
         ctk.CTkLabel(frame, text="Тип поверхности:").grid(row=3, column=0, sticky=tk.W, pady=4, padx=(0, 10))
-        self.cbo_surf = ctk.CTkComboBox(frame, values=["auto", "top", "bottom", "boundary"], width=200)
+        self.cbo_surf = ctk.CTkComboBox(frame, values=["auto", "top", "bottom", "boundary"], width=200, state="readonly")
         self.cbo_surf.grid(row=3, column=1, sticky=tk.EW, pady=4)
         self.cbo_surf.set("auto")
 
@@ -575,11 +643,25 @@ class QuickAddPointDialog(tk.Toplevel):
             messagebox.showwarning("Внимание", "Укажите ID / имя точки.", parent=self)
             return
         try:
+            x_val = float(self._x)
+            y_val = float(self._y)
+            if not (math.isfinite(x_val) and math.isfinite(y_val)):
+                raise ValueError("non-finite")
+        except (TypeError, ValueError):
+            messagebox.showwarning("Внимание", "Некорректные координаты X/Y точки.", parent=self)
+            return
+        try:
             h_val = float(self.ent_h.get().replace(",", ".").strip())
+            if not math.isfinite(h_val):
+                raise ValueError("non-finite")
         except ValueError:
             messagebox.showwarning("Внимание", "Некорректная высота H.", parent=self)
             return
-        self.result = (id_str, self._x, self._y, h_val, self.cbo_surf.get())
+        surf_type = self.cbo_surf.get()
+        if surf_type not in ("auto", "top", "bottom", "boundary"):
+            messagebox.showwarning("Внимание", "Недопустимый тип поверхности.", parent=self)
+            return
+        self.result = (id_str, x_val, y_val, h_val, surf_type)
         self.destroy()
 
 
@@ -671,15 +753,53 @@ class FullScreen3DViewer(tk.Toplevel):
         self.ax.set_facecolor(bg_color)
 
         if r.get("custom_tin") and r.get("pts_3d") is not None and r.get("active_simplices") is not None and len(r["active_simplices"]) > 0:
-            pts_3d = r["pts_3d"]
-            active_s = r["active_simplices"]
+            pts_3d = np.asarray(r["pts_3d"], dtype=float)
+            active_s = np.asarray(r["active_simplices"])
+            valid_tin = (
+                pts_3d.ndim == 2 and pts_3d.shape[1] >= 3 and len(pts_3d) >= 3
+                and np.all(np.isfinite(pts_3d[:, :3]))
+                and active_s.ndim == 2 and active_s.shape[1] == 3 and len(active_s) > 0
+                and np.issubdtype(active_s.dtype, np.integer)
+                and int(np.min(active_s)) >= 0 and int(np.max(active_s)) < len(pts_3d)
+            )
+            if not valid_tin:
+                self.ax.text2D(0.5, 0.5, "Некорректные данные TIN для 3D-отображения",
+                               transform=self.ax.transAxes, ha="center", va="center",
+                               color="#ecf0f1" if self._is_dark_theme else "#2c3e50")
+                self.canvas.draw()
+                return
             edge_color = "#3d2212" if self._is_dark_theme else "#5c3818"
             self.ax.plot_trisurf(pts_3d[:, 1], pts_3d[:, 0], pts_3d[:, 2],
                                  triangles=active_s, cmap="copper", alpha=0.92,
                                  edgecolor=edge_color, linewidth=0.6, antialiased=True)
         else:
-            r_step, c_step = calc_3d_stride(r.get("z_top_grid"), target_dim=45)
-            self.ax.plot_surface(r["grid_y"], r["grid_x"], r["z_top_grid"],
+            gx = r.get("grid_x")
+            gy = r.get("grid_y")
+            zt = r.get("z_top_grid")
+            if gx is None or gy is None or zt is None:
+                self.ax.text2D(0.5, 0.5, "Нет данных поверхности для 3D-отображения",
+                               transform=self.ax.transAxes, ha="center", va="center",
+                               color="#ecf0f1" if self._is_dark_theme else "#2c3e50")
+                self.canvas.draw()
+                return
+            gx_a = np.asarray(gx, dtype=float)
+            gy_a = np.asarray(gy, dtype=float)
+            zt_a = np.asarray(zt, dtype=float)
+            if (
+                gx_a.ndim != 2 or gy_a.ndim != 2 or zt_a.ndim != 2
+                or gx_a.shape != gy_a.shape or gx_a.shape != zt_a.shape
+                or gx_a.shape[0] < 2 or gx_a.shape[1] < 2
+                or not np.any(np.isfinite(zt_a))
+                or not np.any(np.isfinite(gx_a))
+                or not np.any(np.isfinite(gy_a))
+            ):
+                self.ax.text2D(0.5, 0.5, "Нет данных поверхности для 3D-отображения",
+                               transform=self.ax.transAxes, ha="center", va="center",
+                               color="#ecf0f1" if self._is_dark_theme else "#2c3e50")
+                self.canvas.draw()
+                return
+            r_step, c_step = calc_3d_stride(zt_a, target_dim=45)
+            self.ax.plot_surface(gy_a, gx_a, zt_a,
                                  cmap="copper", alpha=0.88, edgecolor="none", rstride=r_step, cstride=c_step)
 
         if len(self.boundary_indices) >= 3:
@@ -709,13 +829,20 @@ class FullScreen3DViewer(tk.Toplevel):
         z_bot_g = r.get("z_bot_grid")
 
         if grid_y is not None and grid_x is not None:
-            self.ax.set_xlim(*_pad(float(np.nanmin(grid_y)), float(np.nanmax(grid_y)), 0.05))
-            self.ax.set_ylim(*_pad(float(np.nanmin(grid_x)), float(np.nanmax(grid_x)), 0.05))
+            gy_arr = np.asarray(grid_y, dtype=float)
+            gx_arr = np.asarray(grid_x, dtype=float)
+            gy_fin = gy_arr[np.isfinite(gy_arr)]
+            gx_fin = gx_arr[np.isfinite(gx_arr)]
+            if gy_fin.size > 0 and gx_fin.size > 0:
+                self.ax.set_xlim(*_pad(float(np.min(gy_fin)), float(np.max(gy_fin)), 0.05))
+                self.ax.set_ylim(*_pad(float(np.min(gx_fin)), float(np.max(gx_fin)), 0.05))
 
         if z_top_g is not None:
-            z_vals = z_top_g[~np.isnan(z_top_g)].ravel()
+            zt_arr = np.asarray(z_top_g, dtype=float)
+            z_vals = zt_arr[np.isfinite(zt_arr)].ravel()
             if z_bot_g is not None:
-                z_vals = np.concatenate([z_vals, z_bot_g[~np.isnan(z_bot_g)].ravel()])
+                zb_arr = np.asarray(z_bot_g, dtype=float)
+                z_vals = np.concatenate([z_vals, zb_arr[np.isfinite(zb_arr)].ravel()])
             if len(z_vals) > 0:
                 self.ax.set_zlim(*_pad(float(np.min(z_vals)), float(np.max(z_vals)), 0.08))
 
@@ -764,6 +891,23 @@ class FullScreen3DViewer(tk.Toplevel):
                 except Exception:
                     pass
             self._pan_timer = self.after(25, _delayed)
+
+    def destroy(self):
+        timer_id = getattr(self, "_pan_timer", None)
+        if timer_id is not None:
+            try:
+                self.after_cancel(timer_id)
+            except Exception:
+                pass
+            self._pan_timer = None
+        try:
+            fig = getattr(self, "fig", None)
+            if fig is not None:
+                import matplotlib.pyplot as plt
+                plt.close(fig)
+        except Exception:
+            pass
+        super().destroy()
 
     def _on_mouse_release(self, event):
         if event.button == 3:
@@ -980,6 +1124,24 @@ class TINTableDialog(tk.Toplevel):
         self.bind("<Escape>", lambda e: self.destroy())
         self._populate_table()
 
+    @staticmethod
+    def _parse_valid_simplex(tri, n_pts: int):
+        """Проверяет треугольник: 3 различных целых индекса в [0, n_pts). Возвращает (i0, i1, i2) или None."""
+        try:
+            if len(tri) != 3:
+                return None
+            i0, i1, i2 = tri[0], tri[1], tri[2]
+            if any(isinstance(v, bool) or not isinstance(v, (int, np.integer)) for v in (i0, i1, i2)):
+                return None
+            i0, i1, i2 = int(i0), int(i1), int(i2)
+            if not (0 <= i0 < n_pts and 0 <= i1 < n_pts and 0 <= i2 < n_pts):
+                return None
+            if len({i0, i1, i2}) < 3:
+                return None
+            return (i0, i1, i2)
+        except Exception:
+            return None
+
     def _populate_table(self):
         for item in self.tree.get_children():
             self.tree.delete(item)
@@ -989,18 +1151,26 @@ class TINTableDialog(tk.Toplevel):
             return
 
         total_triangles = len(self.triangles)
+        n_pts = len(self.points)
         active_count = 0
+        invalid_count = 0
         total_area = 0.0
 
         for i, tri in enumerate(self.triangles):
+            parsed = TINTableDialog._parse_valid_simplex(tri, n_pts)
+            if parsed is None:
+                invalid_count += 1
+                continue
+            i0, i1, i2 = parsed
+
             is_excluded = i in self.excluded_set
             status = "❌ Исключен" if is_excluded else "✓ Активен"
-            p1 = self.points[int(tri[0])]
-            p2 = self.points[int(tri[1])]
-            p3 = self.points[int(tri[2])]
-            v1_str = f"#{int(tri[0]) + 1} ({p1.id})"
-            v2_str = f"#{int(tri[1]) + 1} ({p2.id})"
-            v3_str = f"#{int(tri[2]) + 1} ({p3.id})"
+            p1 = self.points[i0]
+            p2 = self.points[i1]
+            p3 = self.points[i2]
+            v1_str = f"#{i0 + 1} ({p1.id})"
+            v2_str = f"#{i1 + 1} ({p2.id})"
+            v3_str = f"#{i2 + 1} ({p3.id})"
 
             # Площадь 2D
             area_2d = 0.5 * abs((p2.y - p1.y) * (p3.x - p1.x) - (p3.y - p1.y) * (p2.x - p1.x))
@@ -1012,8 +1182,9 @@ class TINTableDialog(tk.Toplevel):
                 i + 1, v1_str, v2_str, v3_str, f"{area_2d:.2f}", status
             ))
 
+        extra = f" | Некорректных: {invalid_count}" if invalid_count else ""
         self.lbl_stats.configure(
-            text=f"Всего треугольников: {total_triangles} | Активных: {active_count} | Исключено: {len(self.excluded_set)} | Площадь: {total_area:.1f} м²"
+            text=f"Всего треугольников: {total_triangles} | Активных: {active_count} | Исключено: {len(self.excluded_set)}{extra} | Площадь: {total_area:.1f} м²"
         )
 
     def _on_double_click(self, event):
@@ -1029,15 +1200,30 @@ class TINTableDialog(tk.Toplevel):
                 self._toggle_triangle_status(int(item))
 
     def _toggle_triangle_status(self, idx: int):
-        if idx in self.excluded_set:
-            self.excluded_set.remove(idx)
+        if self.triangles is None or not self.points or idx < 0 or idx >= len(self.triangles):
+            return
+        if TINTableDialog._parse_valid_simplex(self.triangles[idx], len(self.points)) is None:
+            return
+        was_excluded = idx in self.excluded_set
+        new_active = was_excluded  # станет активным, если раньше был исключён
+
+        try:
+            if self.on_toggle_callback:
+                cb_res = self.on_toggle_callback(idx, new_active)
+                if cb_res is False:
+                    return
+            elif self.app and hasattr(self.app, "_toggle_tin_simplex"):
+                app_res = self.app._toggle_tin_simplex(idx)
+                if app_res is False:
+                    return
+        except Exception as e:
+            messagebox.showerror("Ошибка", f"Не удалось переключить состояние треугольника #{idx + 1}:\n{e}", parent=self)
+            return
+
+        if was_excluded:
+            self.excluded_set.discard(idx)
         else:
             self.excluded_set.add(idx)
-
-        if self.on_toggle_callback:
-            self.on_toggle_callback(idx, idx not in self.excluded_set)
-        elif self.app and hasattr(self.app, "_toggle_tin_simplex"):
-            self.app._toggle_tin_simplex(idx)
 
         self._populate_table()
         if self.tree.exists(str(idx)):
@@ -1045,15 +1231,29 @@ class TINTableDialog(tk.Toplevel):
             self.tree.focus(str(idx))
 
     def _enable_all(self):
-        if not self.excluded_set:
+        if not self.excluded_set or self.triangles is None or not self.points:
             return
+        n_pts = len(self.points)
         to_enable = list(self.excluded_set)
-        self.excluded_set.clear()
+        failed = []
         for idx in to_enable:
-            if self.on_toggle_callback:
-                self.on_toggle_callback(idx, True)
-            elif self.app and hasattr(self.app, "_toggle_tin_simplex"):
-                self.app._tin_excluded.discard(idx)
+            if idx < 0 or idx >= len(self.triangles) or TINTableDialog._parse_valid_simplex(self.triangles[idx], n_pts) is None:
+                failed.append(idx)
+                continue
+            try:
+                if self.on_toggle_callback:
+                    cb_res = self.on_toggle_callback(idx, True)
+                    if cb_res is False:
+                        failed.append(idx)
+                        continue
+                elif self.app and hasattr(self.app, "_toggle_tin_simplex"):
+                    app_res = self.app._toggle_tin_simplex(idx)
+                    if app_res is False:
+                        failed.append(idx)
+                        continue
+                self.excluded_set.discard(idx)
+            except Exception:
+                failed.append(idx)
         if self.app:
             self.app._tin_dirty = True
             if hasattr(self.app, "_redraw_tin"):
@@ -1061,6 +1261,8 @@ class TINTableDialog(tk.Toplevel):
             if hasattr(self.app, "calculate_volume") and len(getattr(self.app, "boundary_indices", [])) >= 3:
                 self.app.calculate_volume()
         self._populate_table()
+        if failed:
+            messagebox.showwarning("Внимание", f"Не удалось включить {len(failed)} треугольник(ов).", parent=self)
 
 
 class ToolTip:
@@ -1078,6 +1280,7 @@ class ToolTip:
                 widget.bind("<Enter>", self._on_enter, add=True)
                 widget.bind("<Leave>", self._on_leave, add=True)
                 widget.bind("<ButtonPress>", self._on_leave, add=True)
+                widget.bind("<Destroy>", self._on_leave, add=True)
             except Exception:
                 pass
 
@@ -1408,18 +1611,50 @@ class CartogramDxfExportDialog(tk.Toplevel):
 
         try:
             step_val = float(self.ent_grid_step.get().replace(",", ".").strip())
+            if not math.isfinite(step_val) or step_val <= 0:
+                raise ValueError("non-positive or non-finite")
         except ValueError:
-            step_val = self._auto_step
+            messagebox.showwarning("Внимание", "Укажите корректный положительный шаг сетки (конечное число > 0).", parent=self)
+            return
 
         try:
             th_val = float(self.ent_text_height.get().replace(",", ".").strip())
+            if not math.isfinite(th_val) or th_val <= 0:
+                raise ValueError("non-positive or non-finite")
         except ValueError:
-            th_val = max(0.20, round(step_val * 0.065, 2))
+            messagebox.showwarning("Внимание", "Укажите корректную положительную высоту текста (конечное число > 0).", parent=self)
+            return
+
+        if os.path.exists(out_path):
+            if not messagebox.askyesno(
+                "Подтверждение замены",
+                f"Файл уже существует:\n{out_path}\n\nЗаменить его?",
+                parent=self,
+            ):
+                return
 
         coord_swap = bool(self.chk_coord_swap.get())
 
         try:
-            from dxf_exporter import export_cartogram_dxf
+            from dxf_exporter import export_cartogram_dxf, estimate_cartogram_grid_size, MAX_CARTOGRAM_AXIS_NODES, MAX_CARTOGRAM_CELLS
+            b_arr = (self.calc_results or {}).get("boundary")
+            if b_arr is not None and len(b_arr) >= 2:
+                b_np = np.asarray(b_arr, dtype=float)
+                if b_np.ndim == 2 and b_np.shape[1] >= 2 and np.all(np.isfinite(b_np[:, :2])):
+                    est_nx, est_ny = estimate_cartogram_grid_size(
+                        float(np.min(b_np[:, 0])), float(np.max(b_np[:, 0])),
+                        float(np.min(b_np[:, 1])), float(np.max(b_np[:, 1])),
+                        step_val,
+                    )
+                    if est_nx > MAX_CARTOGRAM_AXIS_NODES or est_ny > MAX_CARTOGRAM_AXIS_NODES or (est_nx * est_ny) > MAX_CARTOGRAM_CELLS:
+                        messagebox.showwarning(
+                            "Слишком мелкий шаг сетки",
+                            f"При шаге {step_val} м потребуется ~{est_nx}×{est_ny} узлов "
+                            f"(лимит: {MAX_CARTOGRAM_AXIS_NODES} по оси, {MAX_CARTOGRAM_CELLS} всего).\n"
+                            "Увеличьте шаг сетки.",
+                            parent=self,
+                        )
+                        return
             ok, msg = export_cartogram_dxf(
                 calc_results=self.calc_results,
                 points=self.points,
@@ -1546,32 +1781,57 @@ class DxfImportDialog(tk.Toplevel):
         f_surf.columnconfigure(1, weight=1)
 
         ctk.CTkLabel(f_surf, text="Поверхность ВЕРХ:", anchor="w").grid(row=0, column=0, sticky="w", padx=10, pady=5)
-        top_options = ["Все слои (единая съёмка)"] + layer_names
-        self.cbo_top = ctk.CTkComboBox(f_surf, values=top_options, width=320)
+        top_sentinel = "Все слои (единая съёмка)"
+        bot_sentinel = "-- Не выбрано (одна поверхность) --"
+        bound_sentinel = "-- Авто (выпуклая оболочка точек) --"
+
+        def _make_option_map(sentinel: str, names):
+            opts = [sentinel]
+            mapping = {sentinel: None}
+            used = {sentinel}
+            for lname in names:
+                label = lname
+                if label in used:
+                    n = 1
+                    candidate = f"[Слой] {lname}"
+                    while candidate in used:
+                        n += 1
+                        candidate = f"[Слой {n}] {lname}"
+                    label = candidate
+                opts.append(label)
+                mapping[label] = lname
+                used.add(label)
+            return opts, mapping
+
+        top_options, self._top_option_map = _make_option_map(top_sentinel, layer_names)
+        self.cbo_top = ctk.CTkComboBox(f_surf, values=top_options, width=320, state="readonly")
         sug_top = self.dxf_data.get("suggested_top_layer")
-        if sug_top and sug_top in layer_names:
-            self.cbo_top.set(sug_top)
+        top_label_for = {v: k for k, v in self._top_option_map.items() if v is not None}
+        if sug_top and sug_top in top_label_for:
+            self.cbo_top.set(top_label_for[sug_top])
         else:
             self.cbo_top.set(top_options[0])
         self.cbo_top.grid(row=0, column=1, sticky="ew", padx=10, pady=5)
 
         ctk.CTkLabel(f_surf, text="Поверхность НИЗ (земля):", anchor="w").grid(row=1, column=0, sticky="w", padx=10, pady=5)
-        bot_options = ["-- Не выбрано (одна поверхность) --"] + layer_names
-        self.cbo_bot = ctk.CTkComboBox(f_surf, values=bot_options, width=320)
+        bot_options, self._bot_option_map = _make_option_map(bot_sentinel, layer_names)
+        self.cbo_bot = ctk.CTkComboBox(f_surf, values=bot_options, width=320, state="readonly")
         sug_bot = self.dxf_data.get("suggested_bottom_layer")
-        if sug_bot and sug_bot in layer_names and sug_bot != sug_top:
-            self.cbo_bot.set(sug_bot)
+        bot_label_for = {v: k for k, v in self._bot_option_map.items() if v is not None}
+        if sug_bot and sug_bot in bot_label_for and sug_bot != sug_top:
+            self.cbo_bot.set(bot_label_for[sug_bot])
         else:
             self.cbo_bot.set(bot_options[0])
         self.cbo_bot.grid(row=1, column=1, sticky="ew", padx=10, pady=5)
 
         ctk.CTkLabel(f_surf, text="Контур границы работ:", anchor="w").grid(row=2, column=0, sticky="w", padx=10, pady=5)
         poly_layers = [l for l in layer_names if layers[l]["polylines_count"] > 0]
-        bound_options = ["-- Авто (выпуклая оболочка точек) --"] + poly_layers
-        self.cbo_boundary = ctk.CTkComboBox(f_surf, values=bound_options, width=320)
+        bound_options, self._bound_option_map = _make_option_map(bound_sentinel, poly_layers)
+        self.cbo_boundary = ctk.CTkComboBox(f_surf, values=bound_options, width=320, state="readonly")
         sug_b = self.dxf_data.get("suggested_boundary_layer")
-        if sug_b and sug_b in poly_layers:
-            self.cbo_boundary.set(sug_b)
+        bound_label_for = {v: k for k, v in self._bound_option_map.items() if v is not None}
+        if sug_b and sug_b in bound_label_for:
+            self.cbo_boundary.set(bound_label_for[sug_b])
         else:
             self.cbo_boundary.set(bound_options[0])
         self.cbo_boundary.grid(row=2, column=1, sticky="ew", padx=10, pady=5)
@@ -1634,17 +1894,47 @@ class DxfImportDialog(tk.Toplevel):
         bot_txt = self.cbo_bot.get()
         b_txt = self.cbo_boundary.get()
 
-        top_layers = None
-        if top_txt and not top_txt.startswith("Все слои"):
-            top_layers = [top_txt]
+        layers_map = (getattr(self, "dxf_data", None) or {}).get("layers", {})
 
-        bottom_layers = None
-        if bot_txt and not bot_txt.startswith("--"):
-            bottom_layers = [bot_txt]
+        top_sentinel = "Все слои (единая съёмка)"
+        bot_sentinel = "-- Не выбрано (одна поверхность) --"
+        bound_sentinel = "-- Авто (выпуклая оболочка точек) --"
 
-        boundary_layer = None
-        if b_txt and not b_txt.startswith("--"):
-            boundary_layer = b_txt
+        def _resolve(txt: str, opt_map, sentinel: str, title: str):
+            if not txt:
+                return None, True
+            if opt_map is not None:
+                if txt not in opt_map:
+                    messagebox.showwarning("Внимание", f"Выбранный слой {title} «{txt}» отсутствует в файле DXF.", parent=self)
+                    return None, False
+                return opt_map[txt], True
+            if txt == sentinel:
+                return None, True
+            if layers_map and txt not in layers_map:
+                messagebox.showwarning("Внимание", f"Выбранный слой {title} «{txt}» отсутствует в файле DXF.", parent=self)
+                return None, False
+            return txt, True
+
+        top_name, ok_t = _resolve(top_txt, getattr(self, "_top_option_map", None), top_sentinel, "ВЕРХ")
+        if not ok_t:
+            return
+        bot_name, ok_b = _resolve(bot_txt, getattr(self, "_bot_option_map", None), bot_sentinel, "НИЗ")
+        if not ok_b:
+            return
+        boundary_layer, ok_bnd = _resolve(b_txt, getattr(self, "_bound_option_map", None), bound_sentinel, "границы")
+        if not ok_bnd:
+            return
+
+        top_layers = [top_name] if top_name is not None else None
+        bottom_layers = [bot_name] if bot_name is not None else None
+
+        if top_layers and bottom_layers and (set(top_layers) & set(bottom_layers)):
+            messagebox.showwarning(
+                "Внимание",
+                "Нельзя выбрать один и тот же слой одновременно для ВЕРХ и НИЗ.",
+                parent=self,
+            )
+            return
 
         coord_swap = bool(self.chk_coord_swap.get())
 
@@ -1663,6 +1953,30 @@ class DxfImportDialog(tk.Toplevel):
             )
             if not ok or not pts:
                 messagebox.showwarning("Внимание", msg, parent=self)
+                return
+
+            if top_layers and bottom_layers:
+                has_top = any(getattr(p, "surface_type", None) == "top" for p in pts)
+                has_bot = any(getattr(p, "surface_type", None) == "bottom" for p in pts)
+                if not has_top or not has_bot:
+                    missing = []
+                    if not has_top:
+                        missing.append(f"ВЕРХ ({top_txt})")
+                    if not has_bot:
+                        missing.append(f"НИЗ ({bot_txt})")
+                    messagebox.showwarning(
+                        "Внимание",
+                        f"Не найдены точки выбранной поверхности: {', '.join(missing)}.",
+                        parent=self,
+                    )
+                    return
+
+            if boundary_layer and (b_arr is None or len(b_arr) < 3):
+                messagebox.showwarning(
+                    "Внимание",
+                    f"На выбранном слое границы «{boundary_layer}» не найдена замкнутая полилиния (минимум 3 вершины).",
+                    parent=self,
+                )
                 return
 
             self.result_points = pts

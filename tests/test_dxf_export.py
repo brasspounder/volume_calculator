@@ -319,3 +319,123 @@ def test_auto_save_all_tabs_to_project(tmp_path):
     finally:
         tkinter.messagebox.showinfo = orig_showinfo
         tkinter.messagebox.showerror = orig_showerror
+
+
+def test_dxf_cell_volumes_match_total_anisotropic_grid(tmp_path):
+    """Round-3 P0-1: сумма объёмов ячеек в DXF совпадает с общим объёмом при dx != dy."""
+    top = np.array([[0, 0, 2], [10, 0, 2], [10, 1, 2], [0, 1, 2]], dtype=float)
+    bottom = np.array([[0, 0, 0], [10, 0, 0], [10, 1, 0], [0, 1, 0]], dtype=float)
+    res = VolumeCalculator(top, bottom, stitching=False, work_type="grading", grid_resolution=0.2).calculate()
+    assert "error" not in res
+    out_dxf = tmp_path / "anisotropic.dxf"
+    ok, msg = export_cartogram_dxf(
+        res, [], [], str(out_dxf),
+        grid_step=1.0,
+        include_survey_points=False,
+        include_node_elevations=False,
+        include_zero_line=False,
+    )
+    assert ok, msg
+    doc = ezdxf.readfile(str(out_dxf))
+    vals = [float(e.dxf.text.split()[0]) for e in doc.modelspace().query("TEXT") if e.dxf.layer == "ОБЪЕМЫ_ЯЧЕЕК"]
+    assert sum(vals) == pytest.approx(res["v_net"], abs=0.6)
+
+
+def test_dxf_stitched_cut_signed_cell_total(tmp_path):
+    """Round-4 P0-1: в сшитом режиме выемки подписи ячеек имеют отрицательный знак и сходятся с v_net."""
+    b = np.array([[0, 0, 0], [10, 0, 0], [10, 10, 0], [0, 10, 0]], dtype=float)
+    res = VolumeCalculator(np.empty((0, 3)), np.array([[5, 5, -3.0]]), b, work_type="cut", grid_resolution=0.05).calculate()
+    assert res["v_net"] < -90
+    out_dxf = tmp_path / "cut.dxf"
+    ok, msg = export_cartogram_dxf(
+        res, [], [], str(out_dxf),
+        grid_step=2.0, coord_swap=False, text_height=0.2,
+        include_survey_points=False, include_node_elevations=False, include_zero_line=False,
+    )
+    assert ok, msg
+    doc = ezdxf.readfile(str(out_dxf))
+    vals = [float(e.dxf.text.split()[0]) for e in doc.modelspace().query("TEXT") if e.dxf.layer == "ОБЪЕМЫ_ЯЧЕЕК"]
+    assert sum(vals) == pytest.approx(res["v_net"], abs=2.0)
+
+
+def test_dxf_strict_cartogram_no_unsupported_node_labels(tmp_path):
+    """Round-4 P0-2: в строгом режиме без экстраполяции DXF не рисует узловые отметки вне перекрытия."""
+    top = np.array([[0, 0, 2], [2, 0, 2], [2, 1, 2], [0, 1, 2]], dtype=float)
+    bot = np.array([[1, 0, 0], [3, 0, 0], [3, 1, 0], [1, 1, 0]], dtype=float)
+    res = VolumeCalculator(top, bot, stitching=False, work_type="grading", grid_resolution=0.05).calculate()
+    assert res["extrapolated"] is False
+    out_dxf = tmp_path / "strict.dxf"
+    ok, msg = export_cartogram_dxf(
+        res, [], [], str(out_dxf),
+        grid_step=0.5, coord_swap=False, text_height=0.2,
+        include_survey_points=False, include_cell_volumes=False, include_zero_line=False,
+    )
+    assert ok, msg
+    doc = ezdxf.readfile(str(out_dxf))
+    labels = [
+        e for e in doc.modelspace().query("TEXT")
+        if e.dxf.layer in ("ОТМЕТКИ_РАБОЧИЕ_НАСЫПЬ", "ОТМЕТКИ_РАБОЧИЕ_ВЫЕМКА")
+    ]
+    unsupported = [e for e in labels if e.dxf.insert.x < 0.8 or e.dxf.insert.x > 2.3]
+    assert unsupported == []
+
+
+def test_dxf_coarse_cartogram_cell_conserves_volume(tmp_path):
+    """Round-5 P0-1: при грубом шаге картограммы (10 м на 1x1 м) объём ячейки не теряется."""
+    top = np.array([[0, 0, 2], [1, 0, 2], [1, 1, 2], [0, 1, 2]], dtype=float)
+    bot = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], dtype=float)
+    res = VolumeCalculator(top, bot, stitching=False, work_type="grading").calculate()
+    out_dxf = tmp_path / "coarse.dxf"
+    ok, msg = export_cartogram_dxf(
+        res, [], [], str(out_dxf),
+        grid_step=10.0, coord_swap=False, text_height=0.2,
+        include_survey_points=False, include_node_elevations=False, include_zero_line=False,
+    )
+    assert ok, msg
+    doc = ezdxf.readfile(str(out_dxf))
+    vals = [float(e.dxf.text.split()[0]) for e in doc.modelspace().query("TEXT") if e.dxf.layer == "ОБЪЕМЫ_ЯЧЕЕК"]
+    assert sum(vals) == pytest.approx(res["v_net"], abs=0.11)
+
+
+def test_dxf_stitched_custom_tin_excluded_node_not_fabricated(tmp_path):
+    """Round-5 P0-2: в stitched custom TIN исключённый треугольник не получает вымышленную узловую отметку."""
+    top = np.array([[0, 0, 2], [2, 0, 2], [2, 2, 2], [0, 2, 2], [1, 1, 2]], dtype=float)
+    bot = np.array([[0, 0, 0], [2, 0, 0], [2, 2, 0], [0, 2, 0]], dtype=float)
+    tri = np.array([[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]])
+    res = VolumeCalculator(top, bot, bot, stitching=True, work_type="fill", grid_resolution=0.05).calculate_with_custom_tin(
+        top[:, :2], tri, {0}, pts_3d=top, tin_surface="top"
+    )
+    assert "error" not in res
+    out_dxf = tmp_path / "excluded.dxf"
+    ok, msg = export_cartogram_dxf(
+        res, [], [], str(out_dxf),
+        grid_step=0.5, coord_swap=False, text_height=0.2,
+        include_survey_points=False, include_cell_volumes=False, include_zero_line=False,
+    )
+    assert ok, msg
+    doc = ezdxf.readfile(str(out_dxf))
+    bad = [
+        e.dxf.text for e in doc.modelspace().query("TEXT")
+        if e.dxf.layer == "ОТМЕТКИ_РАБОЧИЕ_НАСЫПЬ"
+        and abs(e.dxf.insert.x - 1.05) < 0.01
+        and abs(e.dxf.insert.y - 0.1) < 0.01
+    ]
+    assert bad == []
+
+
+def test_dxf_atomic_save_failure_preserves_existing(tmp_path):
+    """P0-02: при ошибке сохранения DXF существующий файл остаётся нетронутым, временных файлов нет."""
+    from unittest.mock import patch
+    from dxf_exporter import _atomic_save_dxf
+    import ezdxf
+
+    out = tmp_path / "existing.dxf"
+    out.write_bytes(b"OLD_DXF_CONTENT")
+    doc = ezdxf.new("R2010")
+
+    with patch.object(doc, "saveas", side_effect=OSError("synthetic dxf write failure")):
+        with pytest.raises(OSError):
+            _atomic_save_dxf(doc, str(out))
+
+    assert out.read_bytes() == b"OLD_DXF_CONTENT"
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".dxf_tmp_")] == []

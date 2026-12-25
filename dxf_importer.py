@@ -27,6 +27,21 @@ except ImportError:
 from geo_parser import GeoPoint
 
 
+def _shoelace_area_2d(pts_2d: List[Tuple[float, float]]) -> float:
+    """Вычисление площади полигона с локальным сдвигом для защиты от потери точности float64."""
+    if len(pts_2d) < 3:
+        return 0.0
+    x0, y0 = pts_2d[0]
+    n = len(pts_2d)
+    acc = 0.0
+    for i in range(n):
+        xi = pts_2d[i][0] - x0
+        yi_prev = pts_2d[i - 1][1] - y0
+        yi_next = pts_2d[(i + 1) % n][1] - y0
+        acc += xi * (yi_next - yi_prev)
+    return 0.5 * abs(acc)
+
+
 def is_dxf_available() -> bool:
     """Проверяет, доступна ли библиотека ezdxf."""
     return EZDXF_AVAILABLE
@@ -111,9 +126,8 @@ def inspect_dxf_layers(filepath: str) -> Tuple[bool, Union[Dict[str, Any], str]]
 
             if is_closed and len(pts_2d) >= 3:
                 linfo["closed_polylines_count"] += 1
-                # Вычисление площади многоугольника (формула Гаусса)
-                area = 0.5 * abs(sum(pts_2d[i][0] * (pts_2d[(i + 1) % len(pts_2d)][1] - pts_2d[i - 1][1])
-                                     for i in range(len(pts_2d))))
+                # Вычисление площади многоугольника (формула Гаусса с локальным сдвигом)
+                area = _shoelace_area_2d(pts_2d)
                 closed_polylines.append({
                     "layer": layer_name,
                     "points_count": len(pts_2d),
@@ -261,6 +275,11 @@ def extract_dxf_geometry(
         elif top_layers_set:
             if layer not in top_layers_set:
                 continue
+            surf_type = "top"
+        elif bottom_layers_set:
+            if layer not in bottom_layers_set:
+                continue
+            surf_type = "bottom"
 
         # 1. Точки POINT
         if include_points and dxftype == "POINT":
@@ -376,8 +395,7 @@ def extract_dxf_geometry(
                     pass
 
                 if is_closed and len(pts_2d) >= 3:
-                    area = 0.5 * abs(sum(pts_2d[i][0] * (pts_2d[(i + 1) % len(pts_2d)][1] - pts_2d[i - 1][1])
-                                         for i in range(len(pts_2d))))
+                    area = _shoelace_area_2d(pts_2d)
                     if area > best_area:
                         best_area = area
                         best_poly = pts_2d

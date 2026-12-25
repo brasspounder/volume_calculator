@@ -16,6 +16,8 @@
 """
 
 import math
+import os
+import tempfile
 from typing import Dict, Any, List, Optional, Tuple
 import numpy as np
 
@@ -25,6 +27,50 @@ try:
     EZDXF_AVAILABLE = True
 except ImportError:
     EZDXF_AVAILABLE = False
+
+
+def _atomic_save_dxf(doc, output_path: str) -> None:
+    """Атомарно сохраняет DXF через временный файл в той же директории с проверкой чтения."""
+    abs_out = os.path.abspath(output_path)
+    out_dir = os.path.dirname(abs_out)
+    os.makedirs(out_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".dxf_tmp_", suffix=".dxf", dir=out_dir)
+    os.close(fd)
+    try:
+        doc.saveas(tmp_path)
+        if not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) <= 0:
+            raise IOError("Сформированный временный DXF-файл пуст")
+        ezdxf.readfile(tmp_path)
+        os.replace(tmp_path, abs_out)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+MAX_CARTOGRAM_AXIS_NODES = 1000
+MAX_CARTOGRAM_CELLS = 250000
+
+
+def estimate_cartogram_grid_size(x_min: float, x_max: float, y_min: float, y_max: float, step: float) -> Tuple[int, int]:
+    """Оценивает число узлов сетки картограммы (nx, ny) без выделения памяти."""
+    if not all(math.isfinite(float(v)) for v in (x_min, x_max, y_min, y_max, step)) or float(step) <= 0.0:
+        raise ValueError("Границы и шаг сетки должны быть конечными числами (шаг > 0)")
+    step_f = float(step)
+    gx_min = math.floor(float(x_min) / step_f) * step_f
+    gx_max = math.ceil(float(x_max) / step_f) * step_f
+    gy_min = math.floor(float(y_min) / step_f) * step_f
+    gy_max = math.ceil(float(y_max) / step_f) * step_f
+    span_x = gx_max - gx_min
+    span_y = gy_max - gy_min
+    if not (math.isfinite(span_x) and math.isfinite(span_y)) or span_x < 0 or span_y < 0:
+        raise ValueError("Недопустимый диапазон координат для сетки картограммы")
+    nx = int(math.floor((span_x + step_f * 0.5) / step_f)) + 1
+    ny = int(math.floor((span_y + step_f * 0.5) / step_f)) + 1
+    return nx, ny
 
 
 # Стандартные слои DXF с цветами ACI и весами линий (в сотых долях мм)
@@ -216,11 +262,47 @@ def export_cartogram_dxf(
         if bot_pts_arr is None or len(bot_pts_arr) == 0:
             bot_pts_arr = np.array([[p.x, p.y, p.h] for p in points if getattr(p, "surface_type", None) == "bottom"])
 
-        from scipy.interpolate import NearestNDInterpolator
-        fallback_top = NearestNDInterpolator(top_pts_arr[:, :2], top_pts_arr[:, 2]) if (top_pts_arr is not None and len(top_pts_arr) > 0) else None
-        fallback_bot = NearestNDInterpolator(bot_pts_arr[:, :2], bot_pts_arr[:, 2]) if (bot_pts_arr is not None and len(bot_pts_arr) > 0) else None
+        # Единый режим знака и политики экстраполяции из результатов расчёта
+        stitching_flag = calc_results.get("stitching")
+        work_type_val = calc_results.get("work_type")
+        is_stitched_cut = (
+            (bool(stitching_flag) and work_type_val == "cut")
+            or (
+                stitching_flag is None
+                and work_type_val == "cut"
+                and float(calc_results.get("v_fill", 0.0)) == 0.0
+                and float(calc_results.get("v_cut", 0.0)) > 0.0
+                and float(calc_results.get("v_net", 0.0)) < 0.0
+            )
+        )
+        is_stitched_fill = (bool(stitching_flag) if stitching_flag is not None else False) and work_type_val == "fill"
+        allow_node_fallback = (
+            not bool(calc_results.get("custom_tin", False))
+            and not bool(calc_results.get("has_excluded_triangles", False))
+            and (
+                (bool(stitching_flag) if stitching_flag is not None else True)
+                or bool(calc_results.get("extrapolated", False))
+            )
+        )
+
+        fallback_top = None
+        fallback_bot = None
+        if allow_node_fallback:
+            from scipy.interpolate import NearestNDInterpolator
+            fallback_top = NearestNDInterpolator(top_pts_arr[:, :2], top_pts_arr[:, 2]) if (top_pts_arr is not None and len(top_pts_arr) > 0) else None
+            fallback_bot = NearestNDInterpolator(bot_pts_arr[:, :2], bot_pts_arr[:, 2]) if (bot_pts_arr is not None and len(bot_pts_arr) > 0) else None
 
         # ── 3. Построение координатной сетки квадратов ──────────────────────────
+        try:
+            est_nx, est_ny = estimate_cartogram_grid_size(x_min, x_max, y_min, y_max, step)
+        except (ValueError, OverflowError) as e:
+            return False, f"Недопустимый шаг или границы сетки картограммы: {e}"
+        if est_nx > MAX_CARTOGRAM_AXIS_NODES or est_ny > MAX_CARTOGRAM_AXIS_NODES or (est_nx * est_ny) > MAX_CARTOGRAM_CELLS:
+            return False, (
+                f"Слишком мелкий шаг сетки ({step} м): потребуется ~{est_nx}×{est_ny} узлов "
+                f"(лимит: {MAX_CARTOGRAM_AXIS_NODES} по оси, {MAX_CARTOGRAM_CELLS} всего). Увеличьте шаг сетки."
+            )
+
         grid_x_min = math.floor(x_min / step) * step
         grid_x_max = math.ceil(x_max / step) * step
         grid_y_min = math.floor(y_min / step) * step
@@ -265,9 +347,15 @@ def export_cartogram_dxf(
                     except Exception:
                         pass
 
-                if not np.isnan(z_t) and not np.isnan(z_b):
-                    dh = z_t - z_b
-                    node_elevations[(i, j)] = (z_t, z_b, dh)
+                if np.isfinite(z_t) and np.isfinite(z_b):
+                    raw_dh = z_t - z_b
+                    if is_stitched_cut:
+                        dh_signed = -max(0.0, raw_dh)
+                    elif is_stitched_fill:
+                        dh_signed = max(0.0, raw_dh)
+                    else:
+                        dh_signed = raw_dh
+                    node_elevations[(i, j)] = (z_t, z_b, dh_signed)
 
         # ── 4. Отрисовка квадратов и линий сетки ────────────────────────────────
         if include_grid:
@@ -369,7 +457,16 @@ def export_cartogram_dxf(
             fine_dh = calc_results.get("dh_grid")
             fine_mask = calc_results.get("inside_mask")
             fine_res = calc_results.get("grid_resolution", 0.5)
-            cell_unit_area = float(fine_res * fine_res)
+            cell_unit_area = calc_results.get("cell_area")
+            if cell_unit_area is None:
+                if fine_gx is not None and fine_gy is not None and fine_gx.ndim == 2 and fine_gx.shape[1] >= 2 and fine_gy.shape[0] >= 2:
+                    dx_f = abs(float(np.median(np.diff(fine_gx[0, :]))))
+                    dy_f = abs(float(np.median(np.diff(fine_gy[:, 0]))))
+                    cell_unit_area = dx_f * dy_f
+                else:
+                    cell_unit_area = float(fine_res * fine_res)
+            else:
+                cell_unit_area = float(cell_unit_area)
 
             for i in range(len(x_coords) - 1):
                 x1, x2 = x_coords[i], x_coords[i + 1]
@@ -379,22 +476,35 @@ def export_cartogram_dxf(
                     # Проверяем, попадает ли центр квадрата или его узлы внутрь границы
                     xc_mid = (x1 + x2) * 0.5
                     yc_mid = (y1 + y2) * 0.5
-                    if not bound_path.contains_point((xc_mid, yc_mid), radius=step * 0.6):
-                        continue
+                    label_x, label_y = xc_mid, yc_mid
 
                     v_f_cell = 0.0
                     v_c_cell = 0.0
                     s_cell = 0.0
 
                     if fine_gx is not None and fine_gy is not None and fine_dh is not None and fine_mask is not None:
-                        # Отбираем точки мелкой сетки, попадающие в данный квадрат
-                        box_m = (fine_gx >= x1) & (fine_gx < x2) & (fine_gy >= y1) & (fine_gy < y2) & fine_mask
+                        # Сначала отбираем валидные точки мелкой сетки внутри ячейки —
+                        # даже при грубом шаге не теряем покрытие, если центр ячейки вне контура.
+                        box_m = (fine_gx >= x1) & (fine_gx < x2) & (fine_gy >= y1) & (fine_gy < y2) & fine_mask & np.isfinite(fine_dh)
                         dh_box = fine_dh[box_m]
-                        if len(dh_box) > 0:
-                            s_cell = float(len(dh_box) * cell_unit_area)
+                        if len(dh_box) == 0:
+                            continue
+                        s_cell = float(len(dh_box) * cell_unit_area)
+                        if is_stitched_cut:
+                            v_f_cell = 0.0
+                            v_c_cell = float(np.sum(np.maximum(dh_box, 0.0)) * cell_unit_area)
+                        elif is_stitched_fill:
+                            v_f_cell = float(np.sum(np.maximum(dh_box, 0.0)) * cell_unit_area)
+                            v_c_cell = 0.0
+                        else:
                             v_f_cell = float(np.sum(dh_box[dh_box > 0]) * cell_unit_area)
                             v_c_cell = float(np.abs(np.sum(dh_box[dh_box < 0])) * cell_unit_area)
+                        if not bound_path.contains_point((xc_mid, yc_mid)):
+                            label_x = float(np.mean(fine_gx[box_m]))
+                            label_y = float(np.mean(fine_gy[box_m]))
                     else:
+                        if not bound_path.contains_point((xc_mid, yc_mid), radius=step * 0.6):
+                            continue
                         # Fallback по 4 узлам
                         active_dhs = [node_elevations[n][2] for n in [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)] if n in node_elevations]
                         if active_dhs:
@@ -408,7 +518,7 @@ def export_cartogram_dxf(
                     if s_cell <= 0.05 and (v_f_cell + v_c_cell) <= 0.01:
                         continue
 
-                    cad_xc, cad_yc = to_cad(xc_mid, yc_mid)
+                    cad_xc, cad_yc = to_cad(label_x, label_y)
 
                     # Формируем подпись объёма и площади
                     lines_to_draw = []
@@ -451,7 +561,7 @@ def export_cartogram_dxf(
             _add_results_text_block(msp, calc_results, tb_x0, tb_y0, text_height=th * 0.65)
 
         # Сохранение файла
-        doc.saveas(output_path)
+        _atomic_save_dxf(doc, output_path)
         return True, f"Картограмма успешно экспортирована в DXF:\n{output_path}"
 
     except Exception as e:
@@ -553,7 +663,7 @@ def export_surface_3d_dxf(
             doc.layers.add("РЕЗУЛЬТАТЫ_РАСЧЕТА", color=7, lineweight=25)
             _add_results_text_block(msp, calc_results, tb_x0, tb_y0, text_height=0.35)
 
-        doc.saveas(output_path)
+        _atomic_save_dxf(doc, output_path)
         return True, f"3D модель ({surf_name}) успешно экспортирована в DXF:\n{output_path}"
     except Exception as e:
         return False, f"Ошибка при экспорте 3D модели в DXF: {e}"
@@ -606,31 +716,40 @@ def export_tin_dxf(
             cad_bound = [to_cad(pt[0], pt[1]) for pt in boundary[:, :2]]
             msp.add_lwpolyline(cad_bound, close=True, dxfattribs={"layer": "0_ГРАНИЦА_РАБОТ", "lineweight": 50})
 
-        # Получаем треугольники TIN с учетом целевой поверхности
-        if is_cut:
-            surf_pts = calc_results.get("bottom_surface_pts")
-            if surf_pts is None or len(surf_pts) == 0:
-                surf_pts = np.array([[p.x, p.y, p.h] for p in points if getattr(p, "surface_type", None) == "bottom"])
-        else:
-            surf_pts = calc_results.get("top_surface_pts")
-            if surf_pts is None or len(surf_pts) == 0:
-                surf_pts = np.array([[p.x, p.y, p.h] for p in points if getattr(p, "surface_type", None) == "top"])
-
-        if surf_pts is not None and len(surf_pts) >= 3:
-            pts_3d = surf_pts
-            from scipy.spatial import Delaunay
-            tri = Delaunay(pts_3d[:, :2])
-            simplices = tri.simplices
-        else:
-            simplices = tin_simplices if tin_simplices is not None else calc_results.get("active_simplices")
+        # Получаем треугольники TIN: различаем None (построить автоматически) и явно переданный
+        # пустой массив (все треугольники исключены пользователем — НЕ перестраиваем заново!).
+        explicit_simplices = tin_simplices if tin_simplices is not None else calc_results.get("active_simplices")
+        if explicit_simplices is not None:
+            if len(explicit_simplices) == 0:
+                return False, "Нет активных треугольников TIN для экспорта (все треугольники исключены)"
+            simplices = explicit_simplices
             pts_3d = calc_results.get("pts_3d")
             if pts_3d is None or len(pts_3d) == 0:
-                pts_3d = np.array([[p.x, p.y, p.h] for p in points])
+                pts_3d = np.array([[p.x, p.y, p.h] for p in points], dtype=float)
+        else:
+            if is_cut:
+                surf_pts = calc_results.get("bottom_surface_pts")
+                if surf_pts is None or len(surf_pts) == 0:
+                    surf_pts = np.array([[p.x, p.y, p.h] for p in points if getattr(p, "surface_type", None) == "bottom"])
+            else:
+                surf_pts = calc_results.get("top_surface_pts")
+                if surf_pts is None or len(surf_pts) == 0:
+                    surf_pts = np.array([[p.x, p.y, p.h] for p in points if getattr(p, "surface_type", None) == "top"])
 
-            if (simplices is None or len(simplices) == 0) and len(pts_3d) >= 3:
+            if surf_pts is not None and len(surf_pts) >= 3:
+                pts_3d = surf_pts
                 from scipy.spatial import Delaunay
                 tri = Delaunay(pts_3d[:, :2])
                 simplices = tri.simplices
+            else:
+                simplices = None
+                pts_3d = calc_results.get("pts_3d")
+                if pts_3d is None or len(pts_3d) == 0:
+                    pts_3d = np.array([[p.x, p.y, p.h] for p in points])
+                if len(pts_3d) >= 3:
+                    from scipy.spatial import Delaunay
+                    tri = Delaunay(pts_3d[:, :2])
+                    simplices = tri.simplices
 
         if simplices is not None and len(simplices) > 0 and len(pts_3d) >= 3:
             drawn_edges = set()
@@ -677,7 +796,7 @@ def export_tin_dxf(
             doc.layers.add("РЕЗУЛЬТАТЫ_РАСЧЕТА", color=7, lineweight=25)
             _add_results_text_block(msp, calc_results, tb_x0, tb_y0, text_height=0.35)
 
-        doc.saveas(output_path)
+        _atomic_save_dxf(doc, output_path)
         return True, f"TIN-триангуляция ({surf_label}) успешно экспортирована в DXF:\n{output_path}"
     except Exception as e:
         return False, f"Ошибка при экспорте TIN в DXF: {e}"
@@ -824,7 +943,7 @@ def export_contours_dxf(
             doc.layers.add("РЕЗУЛЬТАТЫ_РАСЧЕТА", color=7, lineweight=25)
             _add_results_text_block(msp, calc_results, tb_x0, tb_y0, text_height=0.35)
 
-        doc.saveas(output_path)
+        _atomic_save_dxf(doc, output_path)
         return True, f"Горизонтали ({surf_label}) успешно экспортированы в DXF:\n{output_path}"
     except Exception as e:
         return False, f"Ошибка при экспорте горизонталей в DXF: {e}"
@@ -916,7 +1035,7 @@ def export_diff_dxf(
             doc.layers.add("РЕЗУЛЬТАТЫ_РАСЧЕТА", color=7, lineweight=25)
             _add_results_text_block(msp, calc_results, tb_x0, tb_y0, text_height=0.35)
 
-        doc.saveas(output_path)
+        _atomic_save_dxf(doc, output_path)
         return True, f"Карта перепада высот успешно экспортирована в DXF:\n{output_path}"
     except Exception as e:
         return False, f"Ошибка при экспорте перепада высот в DXF: {e}"
@@ -1091,7 +1210,7 @@ def export_plan_2d_dxf(
             tb_y0 = max(all_cad_y)
             _add_results_text_block(msp, calc_results, tb_x0, tb_y0, text_height=tb_th)
 
-        doc.saveas(output_path)
+        _atomic_save_dxf(doc, output_path)
         return True, f"2D план ({surf_label}) успешно экспортирован в DXF:\n{output_path}"
     except Exception as e:
         return False, f"Ошибка при экспорте 2D плана в DXF: {e}"

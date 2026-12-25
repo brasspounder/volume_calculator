@@ -132,12 +132,55 @@ class TestParseLine:
 
     def test_comma_decimal_separator(self):
         """Запятая как десятичный разделитель (региональный формат)."""
-        # Тут запятая используется и как разделитель полей, и как десятичный разделитель
-        # Парсер должен справиться через автоматическое определение
         line = "1\t439007,646\t2281305,861\t198,5"
         pt = parse_line(line)
         assert pt is not None
-        assert np.isclose(pt.x, 439007.646, atol=0.001)
+        assert pt.id == "1"
+        assert (pt.x, pt.y, pt.h) == (439007.646, 2281305.861, 198.5)
+
+    def test_semicolon_and_space_decimal_comma(self):
+        """Точка с запятой и пробелы с десятичной запятой сохраняют все координаты точно."""
+        pt_semi = parse_line("P2;439007,646;2281305,861;198,5")
+        assert pt_semi is not None
+        assert (pt_semi.x, pt_semi.y, pt_semi.h) == (439007.646, 2281305.861, 198.5)
+        pt_ws = parse_line("P3 439007,646 2281305,861 198,5")
+        assert pt_ws is not None
+        assert (pt_ws.x, pt_ws.y, pt_ws.h) == (439007.646, 2281305.861, 198.5)
+
+    def test_empty_column_preserves_position(self):
+        """Пустая колонка при явном mapping не сдвигает следующие столбцы."""
+        mapping = {"id": 0, "x": 1, "y": 2, "z": 3}
+        assert parse_line("1,439007.646,2281305.861,,123.0", column_mapping=mapping) is None
+
+    def test_leading_empty_id_tsv_preserves_mapping(self):
+        """Round-2 P0-3: ведущая табуляция (пустой ID) не сдвигает столбцы."""
+        mapping = {"id": 0, "x": 1, "y": 2, "z": 3}
+        pt = parse_line("\t439007.646\t2281305.861\t198.5\t123.0", column_mapping=mapping)
+        assert pt is not None
+        assert (pt.x, pt.y, pt.h) == (439007.646, 2281305.861, 198.5)
+
+    def test_auto_missing_height_does_not_use_id(self):
+        """Round-2 P0-3: при пустой высоте авторазбор не подставляет числовой ID как H."""
+        assert parse_line("1,439007.646,2281305.861,") is None
+        assert parse_line("1\t439007.646\t2281305.861\t") is None
+        assert parse_line("1;439007.646;2281305.861;") is None
+        assert parse_line("1 439007.646 2281305.861") is None
+
+    def test_nonfinite_values_rejected(self):
+        """NaN/Inf отклоняются как при явном mapping, так и при авторазборе."""
+        mapping = {"id": 0, "x": 1, "y": 2, "z": 3}
+        for bad in ("NaN", "inf", "-inf"):
+            assert parse_line(f"1 439007.646 2281305.861 {bad}", column_mapping=mapping) is None
+            assert parse_line(f"1 439007.646 2281305.861 {bad}") is None
+
+    def test_cp1251_file_decoded_strictly(self, tmp_path):
+        """Файл в CP1251 читается с сохранением кириллических ID."""
+        fp = tmp_path / "survey_cp1251.txt"
+        fp.write_bytes("Точка 439007.646 2281305.861 198.5\n".encode("cp1251"))
+        pts = load_points_from_file(str(fp))
+        assert len(pts) == 1
+        assert pts[0].id == "Точка"
+        assert (pts[0].x, pts[0].y, pts[0].h) == (439007.646, 2281305.861, 198.5)
 
 
 # ═══════════════════════════════════════════════════════════════════
