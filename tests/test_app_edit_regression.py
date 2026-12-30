@@ -329,7 +329,7 @@ def test_undo_consistency_with_dialog_add_edit_and_table_toggle():
     a1._on_canvas_press(_evt(xdata=0, ydata=0, button=3))
     a1._on_canvas_motion(_evt(x=20, y=20, xdata=2, ydata=2, button=3))
     a1._on_canvas_release(_evt(x=20, y=20, xdata=2, ydata=2, button=3))
-    env1["PointEditDialog"] = lambda *args, **kw: NS(result=("F", 6.0, 6.0, 1.0, "boundary"))
+    env1["PointEditDialog"] = lambda *args, **kw: NS(result=("F", 6.0, 0.0, 1.0, "boundary"))
     a1._add_point_dialog()
     assert a1._undo_stack == []
     a1._undo_last_action()
@@ -342,7 +342,7 @@ def test_undo_consistency_with_dialog_add_edit_and_table_toggle():
     a1q._on_canvas_motion(_evt(x=20, y=20, xdata=2, ydata=2, button=3))
     a1q._on_canvas_release(_evt(x=20, y=20, xdata=2, ydata=2, button=3))
     a1q.current_mode = NS(get=lambda: "add_point")
-    env1q["QuickAddPointDialog"] = lambda *args, **kw: NS(result=("F", 6.0, 6.0, 1.0, "boundary"))
+    env1q["QuickAddPointDialog"] = lambda *args, **kw: NS(result=("F", 6.0, 0.0, 1.0, "boundary"))
     a1q._handle_point_click(_evt())
     assert a1q._undo_stack == []
     _assert_boundary_consistent(a1q)

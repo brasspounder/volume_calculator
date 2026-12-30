@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """
 Модуль экспорта геодезической картограммы земляных масс в формат DXF (AutoCAD).
 Соответствует требованиям ГОСТ 21.508-2020 (СПДС. Правила выполнения рабочей документации
@@ -667,6 +667,25 @@ def export_surface_3d_dxf(
         return True, f"3D модель ({surf_name}) успешно экспортирована в DXF:\n{output_path}"
     except Exception as e:
         return False, f"Ошибка при экспорте 3D модели в DXF: {e}"
+
+
+def active_simplices_for_export(simplices, excluded=None):
+    """
+    Filter TIN simplices by excluded indices for DXF export while preserving
+    three distinct states:
+    - None -> no explicit triangulation provided (exporter may auto-build);
+    - non-empty (N, 3) int ndarray -> active triangles;
+    - empty (0, 3) int ndarray -> all triangles explicitly excluded (must NOT auto-rebuild).
+    """
+    if simplices is None:
+        return None
+    if len(simplices) == 0:
+        return np.empty((0, 3), dtype=int)
+    excl = set(excluded) if excluded is not None else set()
+    if excl:
+        kept = [s for idx, s in enumerate(simplices) if idx not in excl]
+        return np.array(kept, dtype=int) if kept else np.empty((0, 3), dtype=int)
+    return np.asarray(simplices, dtype=int)
 
 
 def export_tin_dxf(

@@ -1,10 +1,10 @@
-# GeoVolume Pro v1.1.1 (Tkinter Edition)
+# GeoVolume Pro v1.2.0 (Tkinter Edition)
 
-[![Release](https://img.shields.io/github/v/release/brasspounder/volume_calculator?color=0284c7&label=Релиз%20v1.1.1)](https://github.com/brasspounder/volume_calculator/releases/tag/v1.1.1)
-[![Platform](https://img.shields.io/badge/Платформа-Windows%207%2F8%2F10%2F11-22c55e)](https://github.com/brasspounder/volume_calculator/releases/tag/v1.1.1)
+[![Release](https://img.shields.io/github/v/release/brasspounder/volume_calculator?color=0284c7&label=Релиз%20v1.2.0)](https://github.com/brasspounder/volume_calculator/releases/tag/v1.2.0)
+[![Platform](https://img.shields.io/badge/Платформа-Windows%207%2F8%2F10%2F11-22c55e)](https://github.com/brasspounder/volume_calculator/releases/tag/v1.2.0)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3b82f6)](https://www.python.org/)
 
-**GeoVolume Pro v1.1.1** — инженерная программа для расчета объемов земляных масс (насыпь, выемка, баланс) по геодезическим координатам (TXT, CSV, DAT, XYZ). Разработана на классическом графическом стеке Tkinter / Win32 GDI для гарантированной работы на всех версиях Windows, включая Windows 7, 8 и 8.1.
+**GeoVolume Pro v1.2.0** — инженерная программа для расчета объемов земляных масс (насыпь, выемка, баланс) по геодезическим координатам (TXT, CSV, DAT, XYZ). Разработана на классическом графическом стеке Tkinter / Win32 GDI для гарантированной работы на всех версиях Windows, включая Windows 7, 8 и 8.1.
 
 ---
 
@@ -14,11 +14,17 @@
 
 | ОС | Версия | Графический стек | Ссылка на скачивание |
 | :--- | :---: | :---: | :--- |
-| **Windows 7 / 8 / 8.1 / 10 / 11** (64-bit) | **v1.1.1** *(актуальная)* | Tkinter / Win32 GDI | 👉 [**GeoVolumePro_v1.1.1_win64.zip**](https://github.com/brasspounder/volume_calculator/releases/download/v1.1.1/GeoVolumePro_v1.1.1_win64.zip) *(~66 МБ)* |
+| **Windows 7 / 8 / 8.1 / 10 / 11** (64-bit) | **v1.2.0** *(актуальная)* | Tkinter / Win32 GDI | 👉 [**GeoVolumePro_v1.2.0_win64.zip**](https://github.com/brasspounder/volume_calculator/releases/download/v1.2.0/GeoVolumePro_v1.2.0_win64.zip) *(~66 МБ)* |
 
 **Запуск:** распакуйте архив и запустите `GeoVolumePro.exe`.
 
 ---
+
+## Что нового в версии 1.2.0
+
+* **Модульный рефакторинг прикладной логики:** выделены независимые от GUI модули `surface_classification.py`, `calculation_service.py` и `report_formatter.py`, а также хелпер `active_simplices_for_export()` в `dxf_exporter.py`.
+* **Улучшена классификация и расчёт двух поверхностей:** единая классификация по вертикальным парам и плоскостям МНК с проверкой полного ранга и порогом 4 см, учёт точек со статусом `auto` по `split_h`, строгий отказ при незавершённом контуре (1–2 вершины), однозначное разделение подписей «Площадь расчёта (2D)» и «Площадь контура (2D)» при частичном перекрытии.
+* **Надёжность TIN и редактирования:** послойное сохранение/восстановление владельца ручной TIN (`tin_custom_surface`) и исключений (`tin_excluded_by_surface`) с безопасной миграцией старых `.volproj`, защита ручной TIN при переключении поверхности / сбросе к Делоне / Undo, валидация кандидатного контура (`coord_overrides`) и `math.isfinite` до мутации модели при добавлении точек.
 
 ## Что нового в версии 1.1.1
 
@@ -36,7 +42,7 @@
 
 ---
 
-## Возможности версии 1.1.1
+## Возможности версии 1.2.0
 
 * **Совместимость:** 100% поддержка Windows 7 SP1, Windows 8, Windows 8.1, 10 и 11.
 * **Методы расчета:** послойная триангуляция Делоне (TIN) с обрезкой по контуру и численное интегрирование по регулярной сетке.

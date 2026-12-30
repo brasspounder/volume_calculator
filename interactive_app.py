@@ -3635,6 +3635,19 @@ class VolumeApp(_AppBase):
         temp_path = proj_path + ".tmp"
         bak_path = proj_path + ".bak"
 
+        active = self.__dict__.get("_tin_active_surface")
+        custom = self._tin_custom_simplices
+        owner = self.__dict__.get("_tin_custom_surface") if custom is not None else None
+        mesh = custom if custom is not None else self._tin_simplices
+        groups = dict(self.__dict__.get("_tin_excluded_by_surface") or {})
+        def key(t):
+            return tuple(sorted(map(int, t)))
+        if active and self._tin_simplices is not None and len(self._tin_simplices):
+            groups[active] = {key(self._tin_simplices[i]) for i in self._tin_excluded
+                              if 0 <= i < len(self._tin_simplices)}
+        excluded = self._tin_excluded
+        if owner:
+            excluded = {i for i, t in enumerate(custom) if key(t) in groups.get(owner, ())}
         data = {
             "source_file": os.path.basename(filepath),
             "column_mapping": self._column_mapping,
@@ -3649,8 +3662,10 @@ class VolumeApp(_AppBase):
                 for p in self.points
             ],
             "boundary_indices": [int(idx) for idx in self.boundary_indices],
-            "tin_excluded": sorted(int(i) for i in self._tin_excluded),
-            "tin_simplices": [list(map(int, s)) for s in self._tin_simplices] if self._tin_simplices is not None else [],
+            "tin_excluded": sorted(map(int, excluded)),
+            "tin_simplices": [] if mesh is None else [list(map(int, t)) for t in mesh],
+            "tin_custom_surface": owner,
+            "tin_excluded_by_surface": {k: sorted(ts) for k, ts in groups.items()},
             "has_custom_tin": (self._tin_custom_simplices is not None),
             "is_separate_surfaces": self._is_two_surfaces(),
         }
@@ -3892,6 +3907,91 @@ class VolumeApp(_AppBase):
                     if any(ei < 0 or ei >= len(valid_simplices) for ei in new_excluded):
                         raise ValueError("Индекс исключённого треугольника вне диапазона")
 
+                owner = payload.get("tin_custom_surface")
+                raw_groups = payload.get("tin_excluded_by_surface", {})
+                if owner not in (None, "top", "bottom") or not isinstance(raw_groups, dict):
+                    raise ValueError("Invalid TIN metadata")
+                groups = {}
+                for side, rows in raw_groups.items():
+                    if side not in ("top", "bottom") or not isinstance(rows, list):
+                        raise ValueError("Invalid TIN surface")
+                    groups[side] = set()
+                    for row in rows:
+                        if not isinstance(row, list) or len(row) != 3:
+                            raise ValueError("Invalid TIN exclusion")
+                        tri = tuple(sorted(_strict_int(i, "tin_excluded_by_surface") for i in row))
+                        if len(set(tri)) != 3 or tri[0] < 0 or tri[-1] >= n_pts:
+                            raise ValueError("Invalid TIN vertices")
+                        groups[side].add(tri)
+                if groups:
+                    saved = groups.get(owner, set()) if has_custom else set()
+                    new_excluded = {i for i, t in enumerate(valid_simplices)
+                                    if tuple(sorted(t)) in saved}
+                legacy = owner is None and not groups and bool(valid_simplices or new_excluded or has_custom)
+                if legacy or has_custom or any(groups.values()):
+                    top = [p.h for p in pts if p.surface_type == "top"]
+                    bot = [p.h for p in pts if p.surface_type == "bottom"]
+                    two = bool(payload.get("is_separate_surfaces", False)) or (
+                        len(top) >= 3 and len(bot) >= 3
+                        and not any(p.surface_type == "boundary" for p in pts)
+                    )
+                    if two:
+                        if legacy and (not valid_simplices or any(
+                            i < 0 or i >= len(valid_simplices) for i in new_excluded
+                        )):
+                            raise ValueError("Невозможно сопоставить сетку и исключения TIN")
+                        split = ((float(np.mean(top)) if top else 0.0)
+                                 + (float(np.mean(bot)) if bot else 0.0)) / 2.0
+                        labels = [
+                            p.surface_type if p.surface_type in ("top", "bottom")
+                            else ("top" if p.h > split else "bottom") for p in pts
+                        ]
+                        for i, tri in enumerate(valid_simplices if legacy else ()):
+                            sides = {labels[v] for v in tri}
+                            if len(sides) != 1:
+                                raise ValueError("Грань TIN соединяет разные поверхности")
+                            side = sides.pop()
+                            if has_custom:
+                                if owner is not None and owner != side:
+                                    raise ValueError("У пользовательской TIN две поверхности")
+                                owner = side
+                            bucket = groups.setdefault(side, set())
+                            if i in new_excluded:
+                                bucket.add(tuple(sorted(tri)))
+                        if has_custom and (
+                            owner is None or not valid_simplices or any(
+                                labels[v] != owner for t in valid_simplices for v in t
+                            )
+                        ):
+                            raise ValueError("Invalid custom TIN surface or mesh")
+                        if legacy and not has_custom:
+                            new_excluded = set()
+                        for side, excluded in groups.items():
+                            if not excluded:
+                                continue
+                            if has_custom and owner == side:
+                                available = {tuple(sorted(t)) for t in valid_simplices
+                                             if all(labels[v] == side for v in t)}
+                                if not excluded.issubset(available):
+                                    raise ValueError(f"Invalid custom TIN exclusions ({side})")
+                                continue
+                            ids = [i for i, label in enumerate(labels) if label == side]
+                            xy = np.array([[pts[i].x, pts[i].y] for i in ids])
+                            try:
+                                faces = Delaunay(xy).simplices
+                            except Exception as exc:
+                                raise ValueError(
+                                    f"Не удалось построить TIN ({side}) для проверки исключений"
+                                ) from exc
+                            available = {
+                                tuple(sorted(ids[int(v)] for v in face))
+                                for face in faces
+                            }
+                            if not excluded.issubset(available):
+                                raise ValueError(
+                                    f"Сетка TIN ({side}) изменилась. "
+                                    "Невозможно восстановить исключённые грани."
+                                )
                 return (
                     source_path,
                     new_col_mapping,
@@ -3900,7 +4000,7 @@ class VolumeApp(_AppBase):
                     new_bounds,
                     new_excluded,
                     has_custom,
-                    valid_simplices,
+                    valid_simplices, owner, groups,
                 )
 
             (
@@ -3911,7 +4011,7 @@ class VolumeApp(_AppBase):
                 new_bounds,
                 new_excluded,
                 has_custom,
-                valid_simplices,
+                valid_simplices, owner, groups,
             ) = _parse_payload(data)
 
             # Сохраняем прежний проект, если есть отложенное или ранее не удавшееся автосохранение
@@ -3976,7 +4076,7 @@ class VolumeApp(_AppBase):
                             new_bounds,
                             new_excluded,
                             has_custom,
-                            valid_simplices,
+                            valid_simplices, owner, groups,
                         ) = _parse_payload(refreshed)
                 else:
                     self._auto_save_dirty = False
@@ -3989,6 +4089,9 @@ class VolumeApp(_AppBase):
             self.points = pts
             self._is_separate_surfaces = is_separate
             self.boundary_indices = new_bounds
+            self._tin_custom_surface = owner if has_custom else None
+            self._tin_active_surface = self._tin_custom_surface
+            self._tin_excluded_by_surface = groups
             self._tin_excluded = new_excluded
 
             if has_custom and valid_simplices:
@@ -4431,75 +4534,11 @@ class VolumeApp(_AppBase):
             pass
         elif self._detect_two_surfaces_heuristic():
             self._is_separate_surfaces = True
-            # Сначала пытаемся классифицировать по локальным вертикальным парам (корректно для наклонных плит/скатов).
-            classified_by_pairs = False
-            try:
-                coords = np.array([[p.x, p.y, p.h] for p in self.points], dtype=float)
-                span = max(float(np.ptp(coords[:, 0])), float(np.ptp(coords[:, 1])))
-                if span >= 1e-4:
-                    from scipy.spatial import cKDTree
-                    r_tol = min(0.35, max(0.06, span * 0.05))
-                    tree = cKDTree(coords[:, :2])
-                    pairs = tree.query_pairs(r=r_tol)
-                    vert_pairs = [(i, j) for i, j in pairs if abs(coords[i, 2] - coords[j, 2]) >= 0.04]
-                    if len(vert_pairs) >= 3 and (len(vert_pairs) * 2 >= len(self.points) * 0.25):
-                        votes = np.zeros(len(self.points), dtype=int)
-                        for i, j in vert_pairs:
-                            if coords[i, 2] > coords[j, 2]:
-                                votes[i] += 1
-                                votes[j] -= 1
-                            elif coords[j, 2] > coords[i, 2]:
-                                votes[j] += 1
-                                votes[i] -= 1
-                        labels = [None] * len(self.points)
-                        for idx in range(len(self.points)):
-                            if votes[idx] > 0:
-                                labels[idx] = "top"
-                            elif votes[idx] < 0:
-                                labels[idx] = "bottom"
-                        top_idx = [i for i, lbl in enumerate(labels) if lbl == "top"]
-                        bot_idx = [i for i, lbl in enumerate(labels) if lbl == "bottom"]
-                        if len(top_idx) >= 3 and len(bot_idx) >= 3:
-                            # Для непарных точек сравниваем локально подобранные плоскости (верх/низ),
-                            # а не абсолютную отметку ближайшей точки (корректно для наклонных поверхностей).
-                            if any(lbl is None for lbl in labels):
-                                x0, y0 = float(np.mean(coords[:, 0])), float(np.mean(coords[:, 1]))
-                                def _fit_plane(idxs):
-                                    pts_sub = coords[idxs]
-                                    A = np.column_stack((pts_sub[:, 0] - x0, pts_sub[:, 1] - y0, np.ones(len(idxs))))
-                                    if np.linalg.matrix_rank(A[:, :2], tol=1e-9) < 2:
-                                        return None
-                                    coef, _, _, _ = np.linalg.lstsq(A, pts_sub[:, 2], rcond=None)
-                                    return coef if np.all(np.isfinite(coef)) else None
-
-                                plane_top = _fit_plane(top_idx)
-                                plane_bot = _fit_plane(bot_idx)
-                                labeled_idx = top_idx + bot_idx
-                                labeled_tree = cKDTree(coords[labeled_idx, :2])
-                                for idx in range(len(self.points)):
-                                    if labels[idx] is None:
-                                        dx = coords[idx, 0] - x0
-                                        dy = coords[idx, 1] - y0
-                                        z_val = coords[idx, 2]
-                                        if plane_top is not None and plane_bot is not None:
-                                            zt = plane_top[0] * dx + plane_top[1] * dy + plane_top[2]
-                                            zb = plane_bot[0] * dx + plane_bot[1] * dy + plane_bot[2]
-                                            labels[idx] = "top" if abs(z_val - zt) <= abs(z_val - zb) else "bottom"
-                                        else:
-                                            _, nn = labeled_tree.query(coords[idx, :2])
-                                            ref_idx = labeled_idx[int(nn)]
-                                            labels[idx] = "top" if z_val > coords[ref_idx, 2] else "bottom" if z_val < coords[ref_idx, 2] else labels[ref_idx]
-                            for p, lbl in zip(self.points, labels):
-                                p.surface_type = lbl
-                            classified_by_pairs = True
-            except Exception:
-                classified_by_pairs = False
-
-            if not classified_by_pairs:
-                h_vals = [p.h for p in self.points]
-                split_candidate = (min(h_vals) + max(h_vals)) / 2.0
-                for p in self.points:
-                    p.surface_type = "top" if p.h > split_candidate else "bottom"
+            from surface_classification import resolve_two_surface_labels
+            new_labels, _ = resolve_two_surface_labels(self.points, preserve_explicit=False)
+            if new_labels is not None:
+                for p, lbl in zip(self.points, new_labels):
+                    p.surface_type = lbl
         else:
             self._is_separate_surfaces = False
 
@@ -4580,27 +4619,49 @@ class VolumeApp(_AppBase):
     def _auto_split_by_height(self):
         if not self.points:
             return
-        self._invalidate_boundary_cache()
-        undo = self.__dict__.get("_undo_stack")
-        if undo is not None:
-            undo.clear()
         if self._detect_two_surfaces_heuristic() or getattr(self, "_is_separate_surfaces", False):
+            from surface_classification import resolve_two_surface_labels
+            new_labels, preserved_explicit = resolve_two_surface_labels(self.points, preserve_explicit=True)
+            if preserved_explicit:
+                messagebox.showinfo(
+                    "Разделение поверхностей",
+                    "Недостаточно вертикальных пар для автоматического переразбиения.\n"
+                    "Сохранена текущая явная маркировка поверхностей (top/bottom)."
+                )
+                return
+            old_is_sep = bool(getattr(self, "_is_separate_surfaces", False))
+            old_labels = [p.surface_type for p in self.points]
+            if old_is_sep is True and new_labels == old_labels:
+                return
             self._is_separate_surfaces = True
-            h_vals = [p.h for p in self.points]
-            split_candidate = (min(h_vals) + max(h_vals)) / 2.0
-            for p in self.points:
-                p.surface_type = "top" if p.h > split_candidate else "bottom"
+            self._invalidate_boundary_cache()
+            undo = self.__dict__.get("_undo_stack")
+            if undo is not None:
+                undo.clear()
+            for p, lbl in zip(self.points, new_labels):
+                p.surface_type = lbl
         else:
-            self._is_separate_surfaces = False
             work_type = self._detect_work_type_from_points()
             inside_mask = self._ensure_boundary_inside_mask() if len(self.boundary_indices) >= 3 else None
+            new_labels = []
             for i, p in enumerate(self.points):
                 if i in self.boundary_indices:
-                    p.surface_type = "boundary"
+                    new_labels.append("boundary")
                 elif inside_mask is not None and not (bool(inside_mask[i]) if i < len(inside_mask) else False):
-                    p.surface_type = "top" if work_type == "cut" else "bottom"
+                    new_labels.append("top" if work_type == "cut" else "bottom")
                 else:
-                    p.surface_type = self._get_point_surface(p, work_type=work_type)
+                    new_labels.append(self._get_point_surface(p, work_type=work_type))
+            old_is_sep = bool(getattr(self, "_is_separate_surfaces", False))
+            old_labels = [p.surface_type for p in self.points]
+            if old_is_sep is False and new_labels == old_labels:
+                return
+            self._invalidate_boundary_cache()
+            undo = self.__dict__.get("_undo_stack")
+            if undo is not None:
+                undo.clear()
+            self._is_separate_surfaces = False
+            for p, lbl in zip(self.points, new_labels):
+                p.surface_type = lbl
         self._tin_excluded.clear()
         self._tin_excluded_by_surface = {}
         self._tin_custom_simplices = None
@@ -4615,13 +4676,24 @@ class VolumeApp(_AppBase):
         dlg = PointEditDialog(self, title="➕ Добавление новой точки", default_id=next_id)
         if dlg.result:
             id_val, x_val, y_val, h_val, surf_val = dlg.result
+            if not all(math.isfinite(v) for v in (x_val, y_val, h_val)):
+                messagebox.showwarning("Ошибка", "X, Y и H должны быть конечными числами.", parent=self)
+                return
             if surf_val == "auto":
                 mean_bound, split_h, work_type = self._get_split_height()
                 dummy_pt = GeoPoint(id=id_val, x=x_val, y=y_val, h=h_val, surface_type="auto")
                 surf_val = self._get_point_surface(dummy_pt, mean_bound, split_h, work_type)
+            new_idx = len(self.points)
+            if surf_val == "boundary" and len(self.boundary_indices) >= 2:
+                poly_err = self._validate_boundary_candidate(
+                    self.boundary_indices + [new_idx],
+                    coord_overrides={new_idx: (float(y_val), float(x_val))},
+                )
+                if poly_err is not None:
+                    messagebox.showwarning("Некорректный контур", f"Добавление точки делает контур некорректным: {poly_err}.", parent=self)
+                    return
             new_pt = GeoPoint(id=id_val, x=x_val, y=y_val, h=h_val, surface_type=surf_val)
             self.points.append(new_pt)
-            new_idx = len(self.points) - 1
 
             if surf_val == "boundary":
                 self.boundary_indices.append(new_idx)
@@ -4634,6 +4706,8 @@ class VolumeApp(_AppBase):
             self._tin_excluded.clear()
             self._tin_excluded_by_surface = {}
             self._tin_custom_simplices = None
+            self._tin_custom_surface = None
+            self._undo_stack[:] = [a for a in self._undo_stack if a[0] not in ("tin_flip", "auto_flip_group")]
             self._update_all_views()
             self._schedule_auto_save()
             if len(self.boundary_indices) >= 3 or self._is_two_surfaces():
@@ -5455,13 +5529,24 @@ class VolumeApp(_AppBase):
             dlg = QuickAddPointDialog(self, x_val=click_x, y_val=click_y, default_id=next_id)
             if dlg.result:
                 id_val, x_val, y_val, h_val, surf_val = dlg.result
+                if not all(math.isfinite(v) for v in (x_val, y_val, h_val)):
+                    messagebox.showwarning("Ошибка", "X, Y и H должны быть конечными числами.", parent=self)
+                    return
                 if surf_val == "auto":
                     mean_bound, split_h, work_type = self._get_split_height()
                     dummy_pt = GeoPoint(id=id_val, x=x_val, y=y_val, h=h_val, surface_type="auto")
                     surf_val = self._get_point_surface(dummy_pt, mean_bound, split_h, work_type)
+                new_idx = len(self.points)
+                if surf_val == "boundary" and len(self.boundary_indices) >= 2:
+                    poly_err = self._validate_boundary_candidate(
+                        self.boundary_indices + [new_idx],
+                        coord_overrides={new_idx: (float(y_val), float(x_val))},
+                    )
+                    if poly_err is not None:
+                        messagebox.showwarning("Некорректный контур", f"Добавление точки делает контур некорректным: {poly_err}.", parent=self)
+                        return
                 new_pt = GeoPoint(id=id_val, x=x_val, y=y_val, h=h_val, surface_type=surf_val)
                 self.points.append(new_pt)
-                new_idx = len(self.points) - 1
                 if surf_val == "boundary":
                     self.boundary_indices.append(new_idx)
                     undo = self.__dict__.get("_undo_stack")
@@ -5472,6 +5557,8 @@ class VolumeApp(_AppBase):
                 self._tin_excluded.clear()   # триангуляция изменилась
                 self._tin_excluded_by_surface = {}
                 self._tin_custom_simplices = None
+                self._tin_custom_surface = None
+                self._undo_stack[:] = [a for a in self._undo_stack if a[0] not in ("tin_flip", "auto_flip_group")]
                 self._tin_dirty = True
                 self._table_dirty = True
                 self._update_all_views()
@@ -5539,7 +5626,27 @@ class VolumeApp(_AppBase):
     def _undo_last_action(self):
         if not self._undo_stack:
             return
-        action = self._undo_stack.pop()
+        if self._undo_stack[-1][0] in ("tin_flip", "auto_flip_group") and self._is_two_surfaces():
+            target = "bottom" if self._show_bottom.get() and not self._show_top.get() else "top"
+            if self.__dict__.get("_tin_active_surface") != target:
+                self.lbl_tin_stats.configure(text="TIN не соответствует выбранной поверхности.")
+                return
+        action = self._undo_stack[-1]
+        if action[0] in ("tin_flip", "auto_flip_group"):
+            active = self.__dict__.get("_tin_active_surface")
+            if (self._tin_simplices is None or self._tin_custom_simplices is None
+                    or (self._is_two_surfaces() and (active is None or active != self.__dict__.get("_tin_custom_surface")))):
+                self.lbl_tin_stats.configure(text="Для отмены вернитесь к исходной TIN.")
+                return
+            trial = list(map(tuple, self._tin_simplices))
+            flips = [action] if action[0] == "tin_flip" else action[1]
+            for _, i, j, old_i, old_j, new_i, new_j in reversed(flips):
+                if not (0 <= i < len(trial) and 0 <= j < len(trial)
+                        and trial[i] == tuple(new_i) and trial[j] == tuple(new_j)):
+                    self.lbl_tin_stats.configure(text="Сетка изменилась, отмена невозможна.")
+                    return
+                trial[i], trial[j] = tuple(old_i), tuple(old_j)
+        self._undo_stack.pop()
 
         if action[0] == "boundary_add":
             idx = action[1]
@@ -5664,6 +5771,7 @@ class VolumeApp(_AppBase):
                 simplices_list[t2] = list(old_t2)
                 self._tin_simplices = np.array(simplices_list)
                 self._tin_custom_simplices = [tuple(s) for s in simplices_list]
+                self._tin_custom_surface = self.__dict__.get("_tin_active_surface")
                 if callable(getattr(type(self), "_invalidate_calc_results", None)):
                     self._invalidate_calc_results()
                 else:
@@ -5683,6 +5791,7 @@ class VolumeApp(_AppBase):
                 if applied_any:
                     self._tin_simplices = np.array(simplices_list)
                     self._tin_custom_simplices = [tuple(s) for s in simplices_list]
+                    self._tin_custom_surface = self.__dict__.get("_tin_active_surface")
                     if callable(getattr(type(self), "_invalidate_calc_results", None)):
                         self._invalidate_calc_results()
                     else:
@@ -5915,6 +6024,13 @@ class VolumeApp(_AppBase):
         deleted_set = {int(i) for i in deleted_indices}
         if not deleted_set:
             return
+        self._tin_simplices = self._tin_pts_2d = None
+        self._tin_active_surface = self._tin_custom_surface = None
+        self._tin_custom_simplices = self._tin_selected_idx = None
+        self._tin_patches = []
+        self._tin_excluded = set()
+        self._tin_excluded_by_surface = {}
+        self._tin_dirty = True
         sorted_deleted = sorted(deleted_set)
         def _ri(i):
             if i is None:
@@ -6000,12 +6116,17 @@ class VolumeApp(_AppBase):
                 new_undo.append(a)
         self._undo_stack = new_undo
 
-    def _validate_boundary_candidate(self, boundary_indices):
+    def _validate_boundary_candidate(self, boundary_indices, coord_overrides=None):
         """Проверяет кандидатный контур на простоту (отсутствие самопересечений и вырождения)."""
         if len(boundary_indices) < 3:
             return None
+        overrides = coord_overrides or {}
         pts = []
         for bi in boundary_indices:
+            if bi in overrides:
+                py, px = overrides[bi]
+                pts.append([float(py), float(px)])
+                continue
             if not (0 <= bi < len(self.points)):
                 return "Индекс вершины контура вне диапазона точек"
             p = self.points[bi]
@@ -6239,82 +6360,46 @@ class VolumeApp(_AppBase):
                 messagebox.showwarning("Внимание", "Сначала загрузите координаты.")
             return False
 
-        try:
-            res_raw = self.ent_res.get().replace(",", ".").strip()
-            res_val = float(res_raw)
-        except Exception:
-            res_val = 0.2
-        if not math.isfinite(res_val) or res_val <= 0:
-            return _fail("Шаг сетки должен быть конечным положительным числом.")
+        from calculation_service import (
+            apply_shifted_edge_extrapolation,
+            parse_grid_resolution,
+            prepare_calculation_inputs,
+        )
+        res_val, res_err = parse_grid_resolution(self.ent_res.get() if hasattr(self, "ent_res") else 0.2)
+        if res_err is not None:
+            return _fail(res_err)
 
         try:
-            n_pts = len(self.points)
-            raw_bounds = list(getattr(self, "boundary_indices", []) or [])
-            if raw_bounds:
-                seen_bounds = set()
-                for idx_pos, bi in enumerate(raw_bounds):
-                    if isinstance(bi, bool) or not isinstance(bi, int):
-                        return _fail(f"Некорректный индекс точки контура: {bi!r}")
-                    if not (0 <= bi < n_pts):
-                        return _fail(f"Индекс точки контура вне диапазона: {bi}")
-                    # Допускаем замыкающую копию первой вершины в конце контура
-                    is_closing = (idx_pos == len(raw_bounds) - 1 and len(raw_bounds) >= 4 and bi == raw_bounds[0])
-                    if not is_closing and bi in seen_bounds:
-                        return _fail(f"Дублирующийся индекс точки контура: {bi}")
-                    seen_bounds.add(bi)
-                    bp = self.points[bi]
-                    if not (math.isfinite(float(bp.x)) and math.isfinite(float(bp.y)) and math.isfinite(float(bp.h))):
-                        return _fail(f"Точка контура #{bi + 1} содержит неконечные координаты (NaN/Inf).")
-
-            if len(raw_bounds) >= 3:
-                bound_pts = np.array([[self.points[i].x, self.points[i].y, self.points[i].h]
-                                       for i in raw_bounds], dtype=float)
-            else:
-                bound_pts = None
-
             is_two_surfs = self._is_two_surfaces()
             mean_bound, split_h, work_type = self._get_split_height()
-            is_cut = (work_type == "cut")
+            raw_bounds_in = list(getattr(self, "boundary_indices", []) or [])
+            inside_mask = (
+                self._ensure_boundary_inside_mask()
+                if (not is_two_surfs and len(raw_bounds_in) >= 3)
+                else None
+            )
+            prepared, prep_err = prepare_calculation_inputs(
+                self.points,
+                raw_bounds_in,
+                is_two_surfaces=is_two_surfs,
+                work_type=work_type,
+                inside_mask=inside_mask,
+                point_surface_fn=(
+                    (lambda pt: "top" if pt.h > split_h else "bottom")
+                    if is_two_surfs else
+                    (lambda pt: self._get_point_surface(pt, mean_bound, split_h, work_type))
+                ),
+            )
+            if prep_err is not None:
+                return _fail(prep_err)
 
-            top_list, bot_list = [], []
-            inside_mask = self._ensure_boundary_inside_mask() if (not is_two_surfs and len(raw_bounds) >= 3) else None
-            bound_set = set(raw_bounds)
-            for i, p in enumerate(self.points):
-                if is_two_surfs:
-                    # В режиме двух независимых поверхностей точки гарантированно и строго идут в свои массивы
-                    if p.surface_type == "top":
-                        top_list.append([p.x, p.y, p.h])
-                    elif p.surface_type == "bottom":
-                        bot_list.append([p.x, p.y, p.h])
-                    continue
-
-                if i in bound_set or p.surface_type == "boundary":
-                    continue
-
-                # В режиме сшивания по контуру точки за пределами контура не участвуют в расчёте объема данного контура
-                if inside_mask is not None and not (bool(inside_mask[i]) if i < len(inside_mask) else False):
-                    continue
-
-                surf = self._get_point_surface(p, mean_bound, split_h, work_type)
-                if surf == "top":
-                    top_list.append([p.x, p.y, p.h])
-                elif surf == "bottom":
-                    bot_list.append([p.x, p.y, p.h])
-
-            top_arr = np.array(top_list, dtype=float) if top_list else np.empty((0, 3), dtype=float)
-            bot_arr = np.array(bot_list, dtype=float) if bot_list else np.empty((0, 3), dtype=float)
-
-            if is_two_surfs:
-                for label, arr in (("Верх (top)", top_arr), ("Низ (bottom)", bot_arr)):
-                    if len(arr) < 3:
-                        return _fail(f"Для расчёта по двум независимым поверхностям недостаточно точек в поверхности '{label}' (минимум 3).")
-                    if not np.all(np.isfinite(arr)):
-                        return _fail(f"Поверхность '{label}' содержит неконечные координаты (NaN/Inf).")
-                    xy_local = arr[:, :2] - arr[0, :2]
-                    if np.linalg.matrix_rank(xy_local, tol=1e-9) < 2:
-                        return _fail(f"Точки поверхности '{label}' вырождены (лежат на одной прямой или совпадают).")
-
-            work_type_param = "grading" if is_two_surfs else ("cut" if is_cut else "fill")
+            raw_bounds = prepared["raw_bounds"]
+            bound_pts = prepared["bound_pts"]
+            top_arr = prepared["top_arr"]
+            bot_arr = prepared["bot_arr"]
+            work_type_param = prepared["work_type_param"]
+            tin_surface_param = prepared["tin_surface_param"]
+            pts_3d = prepared["pts_3d"]
 
             from volume_engine import VolumeCalculator
             calc = VolumeCalculator(
@@ -6333,8 +6418,6 @@ class VolumeApp(_AppBase):
 
             # Приоритет: если сформированы треугольники TIN (в т.ч. пользовательские переброски),
             # рассчитываем методом TIN с точным построением картограммы и 3D
-            pts_3d = np.array([[p.x, p.y, p.h] for p in self.points], dtype=float)
-            tin_surface_param = "bottom" if is_cut else "top"
             if not is_two_surfs and self._tin_simplices is not None and len(self._tin_simplices) > 0 and len(raw_bounds) >= 3:
                 res = calc.calculate_with_custom_tin(
                     pts_2d=self._tin_pts_2d if self._tin_pts_2d is not None else pts_3d[:, :2],
@@ -6373,32 +6456,15 @@ class VolumeApp(_AppBase):
             if "error" in res:
                 return _fail(res["error"])
 
-            # Для реальных съёмок со слегка смещёнными гранями (две независимые поверхности,
-            # частичное перекрытие >= 50% без полного расхождения) transparently достраиваем края
-            # и сохраняем строгие метрики перекрытия в отчёте.
             if is_two_surfs:
-                strict_ratio = float(res.get("overlap_ratio", 1.0))
-                if math.isfinite(strict_ratio) and 0.50 <= strict_ratio < 0.9999:
-                    strict_res = res
-                    calc_ext = VolumeCalculator(
-                        top_points=top_arr,
-                        bottom_points=bot_arr,
-                        boundary_points=bound_pts,
-                        grid_resolution=res_val,
-                        work_type=work_type_param,
-                        stitching=False,
-                        allow_extrapolation=True,
-                    )
-                    ext_res = calc_ext.calculate()
-                    if "error" not in ext_res:
-                        ext_res["extrapolated"] = True
-                        ext_res["overlap_ratio"] = strict_ratio
-                        ext_res["strict_overlap_area_2d"] = float(strict_res.get("area_2d", 0.0))
-                        ext_res["strict_v_net"] = float(strict_res.get("v_net", 0.0))
-                        ext_res["boundary_area_2d"] = float(
-                            ext_res.get("boundary_area_2d", strict_res.get("boundary_area_2d", ext_res.get("area_2d", 0.0)))
-                        )
-                        res = ext_res
+                res = apply_shifted_edge_extrapolation(
+                    res,
+                    top_arr=top_arr,
+                    bot_arr=bot_arr,
+                    bound_pts=bound_pts,
+                    grid_resolution=res_val,
+                    work_type_param=work_type_param,
+                )
 
             self.calc_results = res
             self._display_results(res)
@@ -6476,60 +6542,10 @@ class VolumeApp(_AppBase):
             self.lbl_report_status.configure(text=f"⚠ Не удалось сохранить отчёт: {e}")
 
     def _display_results(self, r: dict):
+        from report_formatter import format_volume_report
         self.txt_results.config(state=tk.NORMAL)
         self.txt_results.delete("1.0", tk.END)
-
-        is_tin = r.get("custom_tin", False)
-        method_line = (
-            f"• Метод:                  {'TIN (прямой)':>16}\n"
-            f"• Активных треугольников: {r.get('num_triangles', 0):>10d}\n"
-            if is_tin else
-            f"• Метод:                  {'Интерполяция на сетке':>16}\n"
-            f"• Расчетных узлов сетки:  {r.get('num_grid_points', 0):>10d}\n"
-            f"• Шаг сетки:              {r.get('grid_resolution', 0):>10.3f} м\n"
-        )
-
-        overlap_note = ""
-        overlap_ratio = r.get("overlap_ratio", 1.0)
-        if r.get("extrapolated", False):
-            strict_area = r.get("strict_overlap_area_2d", r.get("area_2d", 0.0))
-            bnd_area = r.get("boundary_area_2d", r.get("area_2d", 0.0))
-            strict_v = r.get("strict_v_net")
-            strict_v_line = (
-                f"• Строгий объём (без экстр.): {strict_v:>9.3f} м³\n"
-                if strict_v is not None else ""
-            )
-            overlap_note = (
-                f"\n[!] Экстраполяция краёв (смещённые грани)\n"
-                f"• Перекрытие (строго):    {overlap_ratio * 100:>9.1f} %\n"
-                f"• Общая область (2D):     {strict_area:>10.3f} / {bnd_area:.3f} м²\n"
-                + strict_v_line
-            )
-        elif overlap_ratio < 0.9999:
-            bnd_area = r.get("boundary_area_2d", r.get("area_2d", 0.0))
-            overlap_note = (
-                f"\n[!] Расчёт только в области перекрытия\n"
-                f"• Перекрытие (строго):    {overlap_ratio * 100:>9.1f} %\n"
-                f"• Площадь контура (2D):   {bnd_area:>10.3f} м²\n"
-            )
-
-        report = (
-            f"=== {APP_TITLE} ===\n"
-            f"=== РЕЗУЛЬТАТЫ РАСЧЕТА ОБЪЕМА ===\n"
-            f"• Объем насыпи (Fill):    {r['v_fill']:>10.3f} м³\n"
-            f"• Объем выемки (Cut):     {r['v_cut']:>10.3f} м³\n"
-            f"------------------------------------\n"
-            f"• ИТОГОВЫЙ ОБЪЕМ (Net):   {r['v_net']:>10.3f} м³\n\n"
-            f"• Площадь контура (2D):   {r['area_2d']:>10.3f} м²\n"
-            f"• Площадь верха (3D):     {r['top_area_3d']:>10.3f} м²\n"
-            f"• Площадь низа (3D):      {r['bot_area_3d']:>10.3f} м²\n\n"
-            f"• Средняя мощность слоя:  {r['avg_thickness']:>10.3f} м\n"
-            f"• Макс. мощность слоя:    {r['max_thickness']:>10.3f} м\n"
-            f"• Мин. мощность слоя:     {r['min_thickness']:>10.3f} м\n"
-            + method_line
-            + overlap_note
-        )
-        self.txt_results.insert(tk.END, report)
+        self.txt_results.insert(tk.END, format_volume_report(r, APP_TITLE))
         self.txt_results.config(state=tk.DISABLED)
         self._update_toolbar_volume_labels()
 
@@ -6574,68 +6590,8 @@ class VolumeApp(_AppBase):
 
     def _detect_two_surfaces_heuristic(self) -> bool:
         """Эвристическое определение съемки с двумя параллельными/независимыми поверхностями (например, фундаменты, перекрытия)."""
-        if not self.points or len(self.points) < 6:
-            return False
-        try:
-            coords = np.array([[p.x, p.y, p.h] for p in self.points], dtype=float)
-            h_vals = coords[:, 2]
-            h_min, h_max = float(np.min(h_vals)), float(np.max(h_vals))
-            if h_max - h_min < 0.04:
-                return False
-            span = max(float(np.ptp(coords[:, 0])), float(np.ptp(coords[:, 1])))
-            if span < 1e-4:
-                return False
-
-            from scipy.spatial import cKDTree
-            r_tol = min(0.35, max(0.06, span * 0.05))
-            tree = cKDTree(coords[:, :2])
-            pairs = tree.query_pairs(r=r_tol)
-            vert_pairs = [(i, j) for i, j in pairs if abs(coords[i, 2] - coords[j, 2]) >= 0.04]
-
-            # 1. Значительная доля точек состоит из вертикальных пар (например, углы фундамента или плиты от 5 см)
-            if len(vert_pairs) >= 3 and (len(vert_pairs) * 2 >= len(self.points) * 0.25):
-                return True
-
-            # 2. Истинный бимодальный разрыв по высоте (gap >= 0.20 м без промежуточных точек)
-            # и перекрытие в плане (IoU > 0.45 и area_ratio >= 0.50)
-            if h_max - h_min < 0.20:
-                return False
-            split_candidate = (h_min + h_max) / 2.0
-            idx_top = [i for i, h in enumerate(h_vals) if h > split_candidate]
-            idx_bot = [i for i, h in enumerate(h_vals) if h <= split_candidate]
-            if len(idx_top) >= 3 and len(idx_bot) >= 3:
-                # Если нет вертикальных пар, но один высотный ярус целиком окружён другим
-                # (все внешние вершины ConvexHull принадлежат только одному ярусу, а второй лежит строго внутри),
-                # то это тело с наклонными откосами (насыпь/котлован), а не две параллельные поверхности!
-                try:
-                    hull = ConvexHull(coords[:, :2])
-                    hull_indices = set(hull.vertices)
-                    top_on_hull = any(i in hull_indices for i in idx_top)
-                    bot_on_hull = any(i in hull_indices for i in idx_bot)
-                    if not (top_on_hull and bot_on_hull):
-                        return False
-                except Exception:
-                    pass
-
-                gap = float(np.min(coords[idx_top, 2]) - np.max(coords[idx_bot, 2]))
-                if gap >= 0.20:
-                    bbox_top = (np.min(coords[idx_top, 0]), np.max(coords[idx_top, 0]),
-                                np.min(coords[idx_top, 1]), np.max(coords[idx_top, 1]))
-                    bbox_bot = (np.min(coords[idx_bot, 0]), np.max(coords[idx_bot, 0]),
-                                np.min(coords[idx_bot, 1]), np.max(coords[idx_bot, 1]))
-                    dx_overlap = max(0.0, min(bbox_top[1], bbox_bot[1]) - max(bbox_top[0], bbox_bot[0]))
-                    dy_overlap = max(0.0, min(bbox_top[3], bbox_bot[3]) - max(bbox_top[2], bbox_bot[2]))
-                    area_overlap = dx_overlap * dy_overlap
-                    area_top = max(1e-4, (bbox_top[1] - bbox_top[0]) * (bbox_top[3] - bbox_top[2]))
-                    area_bot = max(1e-4, (bbox_bot[1] - bbox_bot[0]) * (bbox_bot[3] - bbox_bot[2]))
-                    area_union = area_top + area_bot - area_overlap
-                    iou = area_overlap / max(1e-4, area_union)
-                    area_ratio = min(area_top, area_bot) / max(area_top, area_bot)
-                    if iou > 0.45 and area_ratio >= 0.50:
-                        return True
-        except Exception:
-            return False
-        return False
+        from surface_classification import detect_two_surfaces_heuristic
+        return detect_two_surfaces_heuristic(self.points)
 
     def _is_two_surfaces(self) -> bool:
         """Проверяет, является ли проект расчетом по двум независимым поверхностям (Верх и Низ)."""
@@ -8238,13 +8194,11 @@ class VolumeApp(_AppBase):
                     out_path, coord_swap=True
                 )
             elif tab_name == self.TAB_TIN:
-                raw_simps = self.__dict__.get("_tin_simplices")
-                excl = set(self.__dict__.get("_tin_excluded") or set())
-                if raw_simps is not None and len(raw_simps) > 0 and excl:
-                    kept = [s for idx, s in enumerate(raw_simps) if idx not in excl]
-                    tin_simps = np.array(kept, dtype=int) if kept else np.empty((0, 3), dtype=int)
-                else:
-                    tin_simps = raw_simps
+                from dxf_exporter import active_simplices_for_export
+                tin_simps = active_simplices_for_export(
+                    self.__dict__.get("_tin_simplices"),
+                    self.__dict__.get("_tin_excluded"),
+                )
                 ok, msg = export_tin_dxf(
                     self.calc_results, self.points, self.boundary_indices,
                     tin_simps, out_path, coord_swap=True
@@ -8440,6 +8394,16 @@ class VolumeApp(_AppBase):
     def _handle_tin_edge_flip(self, event):
         """Переопределение (переброска) грани треугольника по клику ПКМ"""
         if not getattr(self, "_tin_patches", None):
+            return
+        if self._is_two_surfaces():
+            target = "bottom" if self._show_bottom.get() and not self._show_top.get() else "top"
+            if self.__dict__.get("_tin_active_surface") != target:
+                self.lbl_tin_stats.configure(text="TIN не соответствует выбранной поверхности.")
+                return
+        if (self._tin_custom_simplices is not None
+                and self._is_two_surfaces()
+                and self.__dict__.get("_tin_custom_surface") != self.__dict__.get("_tin_active_surface")):
+            self.lbl_tin_stats.configure(text="Сначала переключитесь на поверхность с ручной TIN и сбросьте её к Делоне.")
             return
         if self._tin_simplices is None or len(self._tin_simplices) == 0:
             return
@@ -8820,7 +8784,7 @@ class VolumeApp(_AppBase):
         self._tin_pts_2d = np.array([[p.x, p.y] for p in self.points])
         self._tin_active_surface = target_working_surf
 
-        if has_prev_mesh:
+        if has_prev_mesh or excl_map:
             restored_tris = excl_map.get(target_working_surf, set())
             new_excl = {
                 idx_s
@@ -9222,6 +9186,19 @@ class VolumeApp(_AppBase):
 
     def _tin_reset_to_delaunay(self):
         """Сбрасывает все ручные переброски рёбер обратно к исходной триангуляции Делоне"""
+        if self._is_two_surfaces():
+            target = "bottom" if self._show_bottom.get() and not self._show_top.get() else "top"
+            if self.__dict__.get("_tin_active_surface") != target:
+                self.lbl_tin_stats.configure(text="TIN не соответствует выбранной поверхности.")
+                return
+        if (self._tin_custom_simplices is not None
+                and self._is_two_surfaces()
+                and self.__dict__.get("_tin_custom_surface") != self.__dict__.get("_tin_active_surface")):
+            self.lbl_tin_stats.configure(text="Сначала переключитесь на поверхность с ручной TIN и сбросьте её к Делоне.")
+            return
+        self._undo_stack[:] = [
+            a for a in self._undo_stack if a[0] not in ("tin_flip", "auto_flip_group")
+        ]
         self._tin_custom_simplices = None
         self._tin_custom_surface = None
         if callable(getattr(type(self), "_invalidate_calc_results", None)):
@@ -9245,6 +9222,16 @@ class VolumeApp(_AppBase):
         4. Если переброска увеличивает |V_cut| + |V_fill| локально — принимает её
         5. Повторяет до стабилизации (max 15 итераций)
         """
+        if self._is_two_surfaces():
+            target = "bottom" if self._show_bottom.get() and not self._show_top.get() else "top"
+            if self.__dict__.get("_tin_active_surface") != target:
+                self.lbl_tin_stats.configure(text="TIN не соответствует выбранной поверхности.")
+                return
+        if (self._tin_custom_simplices is not None
+                and self._is_two_surfaces()
+                and self.__dict__.get("_tin_custom_surface") != self.__dict__.get("_tin_active_surface")):
+            self.lbl_tin_stats.configure(text="Сначала переключитесь на поверхность с ручной TIN и сбросьте её к Делоне.")
+            return
         if self._tin_simplices is None or len(self._tin_simplices) == 0:
             messagebox.showinfo(
                 "Авто-оптимизация",
